@@ -19,6 +19,22 @@ matplotlib>=3.8.0
 mlflow>=2.10.0
 pandas>=2.1.0
 
+# Data formats and configuration
+pyarrow>=14.0.0
+PyYAML>=6.0.1
+tqdm>=4.66.0
+orjson>=3.9.0
+
+# Optional API, storage, and streaming integrations
+confluent-kafka>=2.3.0
+fastapi>=0.109.0
+uvicorn>=0.27.0
+pymongo>=4.6.0
+influxdb-client>=1.39.0
+
+# Hyperparameter tuning scripts
+optuna>=3.5.0
+
 # Utilities
 requests>=2.31.0
 pydantic>=2.5.0

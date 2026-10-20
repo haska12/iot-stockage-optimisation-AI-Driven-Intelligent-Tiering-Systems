@@ -21,9 +21,10 @@ The tier state feature uses three discrete IDs: `0 = Hot`, `1 = Warm`, and `2 = 
 
 ## Quick Start
 
-Use a Python environment with the packages in `requirements.txt` and the additional runtime packages described in [how_to_run_setup.md](how_to_run_setup.md). For dataset preprocessing, put the source Parquet file at `data/raw_data/raw_10M_data.parquet`, then run from the repository root:
+Use a Python environment with the packages in `requirements.txt` and the additional runtime packages described in [how_to_run_setup.md](how_to_run_setup.md). Download the Tencent Cloud Virtual Disk Traces ZIP dataset and place it at `data/raw_data_ziped/Cloud_Disk_dataset.zip`. From the repository root, extract and convert up to 10 million rows into the raw Parquet file, then clean and split the data and generate the training scalers:
 
 ```powershell
+python data/exploratory_data_analysis/extract_raw_data.py
 python data/processed_data/clean_procees_data.py
 ```
 

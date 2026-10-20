@@ -23,7 +23,13 @@ python -c "import torch, pyspark, pyarrow; print('torch', torch.__version__); pr
 
 ## 2. Prepare Data
 
-Place the input trace at `data/raw_data/raw_10M_data.parquet`. It should include `timestamp`, `read_IOPS`, `write_IOPS`, `disk_usage`, and preferably `volume_id` (required for the live volume-isolated path).
+Download the Tencent Cloud Virtual Disk Traces ZIP dataset and save it as `data/raw_data_ziped/Cloud_Disk_dataset.zip`. The extraction script reads disk load data from that archive, combines up to 10 million rows, and creates `data/raw_data/raw_10M_data.parquet` with a `volume_id` column. Run it from the repository root:
+
+```powershell
+python data/exploratory_data_analysis/extract_raw_data.py
+```
+
+Then clean and chronologically split the raw trace, generate the feature tensors, and fit scalers on the training split:
 
 ```powershell
 python data/processed_data/clean_procees_data.py
