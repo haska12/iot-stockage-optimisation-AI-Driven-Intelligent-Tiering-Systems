@@ -1,0 +1,5 @@
+# Phase 4.4 - which registered model this FastAPI process serves for
+# real-time tier routing, and how often it polls the MLflow Model
+# Registry for a newer Production version.
+model_name: drqn
+refresh_interval_seconds: 60

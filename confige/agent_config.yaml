@@ -1,0 +1,26 @@
+action_dim: 4
+batch_size: 64
+bc_target_fraction: 0.109683
+behavior_clone_weight: 0.19794156630725868
+checkpoint_dir: checkpoints
+cold_exploration_probability: 0.011646487017391407
+cpu_threads: 20
+device: cuda
+gamma: 0.99
+hidden_dim: 512
+init_bc_weight: 0.85
+init_epsilon: 0.20
+learning_rate: 0.00030414062556775667
+min_bc_weight: 0.50
+min_epsilon: 0.05
+mixed_precision: true
+occupancy_evaluation_limit: 10000
+pretrain_epochs: 18 #or13
+priority_alpha: 0.875942
+priority_beta: 0.685038
+replay_refresh_size: 4000
+replay_size: 100000
+sequence_length: 12
+state_dim: 5
+target_update_interval: 500
+validation_limit: 14000

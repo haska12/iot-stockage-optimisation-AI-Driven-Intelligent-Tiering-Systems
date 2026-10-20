@@ -1,0 +1,7 @@
+uri: mongodb://localhost:27017
+database: drqn_storage
+collections:
+  metrics: metrics
+  decisions: decisions
+  checkpoints: checkpoints
+connect_timeout_ms: 1500

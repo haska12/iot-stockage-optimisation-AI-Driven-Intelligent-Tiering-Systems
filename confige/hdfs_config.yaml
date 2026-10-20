@@ -1,0 +1,7 @@
+webhdfs_url: http://localhost:9870
+user: root
+base_dir: /drqn-storage
+paths:
+  datasets: /drqn-storage/datasets
+  checkpoints: /drqn-storage/checkpoints
+  metrics: /drqn-storage/metrics

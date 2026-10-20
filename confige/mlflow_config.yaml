@@ -1,0 +1,23 @@
+backend: local
+
+tracking_uri: "sqlite:///db/mlflow.db"
+
+s3:
+  endpoint_url: "http://localhost:9000"
+  bucket: "mlflow-artifacts"
+  artifact_root: "s3://mlflow-artifacts/storage-tiering"
+  access_key_env: "AWS_ACCESS_KEY_ID"
+  secret_key_env: "AWS_SECRET_ACCESS_KEY"
+
+registry_uri: null
+
+experiment_name_template: "{agent_type}/{dataset_split}/{date}"
+
+registered_model_template: "storage_tiering_{agent_type}"
+
+promotion:
+  min_average_reward: -50.0
+  min_slo_compliance_rate: 0.90
+  require_improvement_over_production: true
+
+fail_open: true

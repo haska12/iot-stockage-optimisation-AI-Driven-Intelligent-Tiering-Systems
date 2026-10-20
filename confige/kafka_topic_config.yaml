@@ -1,0 +1,10 @@
+topic_1:
+  topic_name: "iot-storage-workload"
+  num_partitions: 6
+  replication_factor: 1 # Changed from 3 to 1
+  retention_ms: "604800000"
+topic_2:
+  topic_name: "iot-storage-workload-dlq"
+  num_partitions: 3
+  replication_factor: 1 # Changed from 2 to 1
+  retention_ms: "2592000000"

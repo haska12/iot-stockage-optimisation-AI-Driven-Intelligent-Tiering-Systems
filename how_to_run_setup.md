@@ -1,0 +1,107 @@
+# Setup and Run Guide
+
+This guide matches the current repository scripts and configuration. Run commands from the project root (`app-v2`). No `environment.yml` is checked in; create an environment directly from `requirements.txt`.
+
+## 1. Python Environment
+
+On Windows, create and activate a virtual environment, then install the declared requirements and packages used by optional scripts but not listed in `requirements.txt`:
+
+```powershell
+py -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+pip install -r requirements.txt pyarrow tqdm confluent-kafka fastapi uvicorn pymongo
+```
+
+Install a PyTorch build appropriate for the machine if the default installation does not match the available CPU/GPU. The agent device is configured in `confige/agent_config.yaml`. On Windows, PyTorch may also require the Microsoft Visual C++ Redistributable: [latest supported downloads](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist).
+
+Check the key runtime packages:
+
+```powershell
+python -c "import torch, pyspark, pyarrow; print('torch', torch.__version__); print('pyspark', pyspark.__version__); print('pyarrow', pyarrow.__version__)"
+```
+
+## 2. Prepare Data
+
+Place the input trace at `data/raw_data/raw_10M_data.parquet`. It should include `timestamp`, `read_IOPS`, `write_IOPS`, `disk_usage`, and preferably `volume_id` (required for the live volume-isolated path).
+
+```powershell
+python data/processed_data/clean_procees_data.py
+```
+
+This creates three five-feature tensors in `data/process_data/`, the raw online trace in the same directory, and training-fitted scalers in `data/scaler/scalers.json`. See [DATA_SPLITS.md](DATA_SPLITS.md) for definitions and boundary behavior.
+
+## 3. Start Docker Services
+
+Install and start Docker Desktop, then launch the services from the repository root:
+
+```powershell
+docker compose up -d
+docker compose ps
+```
+
+The compose file includes Kafka, Kafka UI, Redis, Spark, HDFS, MongoDB, InfluxDB, and MLflow. Useful local interfaces are Kafka UI at `http://localhost:8081`, HDFS NameNode at `http://localhost:9870`, Spark Master at `http://localhost:8080`, and MLflow at `http://localhost:5000`.
+
+The compose file exposes Kafka's host listener on port `29092` and advertises `localhost:29092` to host clients. Set `bootstrap_servers: "localhost:29092"` in `confige/kafka_config.yaml` before running the host-side producer, and pass `--bootstrap_servers localhost:29092` to the consumer. The consumer also requires the Kafka/Spark JARs already present in `jars/`, Java available on `PATH`, and a valid `jars_dir` in `confige/sparck_config.yaml`.
+
+## 4. Train and Evaluate
+
+Train from the generated tensor files. This example disables optional MongoDB and MLflow logging:
+
+```powershell
+python script/train.py --model drqn --epochs 5 --max-steps 1000 --limit 100000 --no-mongo --no-mlflow
+```
+
+The supported model choices are `drqn`, `dqn`, `double_dqn`, and `pure_lstm`. Training reads defaults from `confige/agent_config.yaml` and model-specific YAML configuration. Checkpoints are written under `checkpoints/` when a training epoch meets the configured evaluation gates.
+
+Run offline evaluation only after a compatible checkpoint exists:
+
+```powershell
+python script/test_offline.py --model drqn --test-data data/process_data/test_offline_features.pt --limit 10000 --no-mongo --no-mlflow
+```
+
+Training and evaluation logs are stored in `metrics/`; MLflow and MongoDB logging can be enabled by omitting the disable flags and configuring the corresponding YAML files.
+
+## 5. Run Streaming Replay
+
+Start the Spark consumer in one terminal:
+
+```powershell
+python script/run_consumer.py --topic iot-storage-workload --bootstrap_servers localhost:29092 --checkpoint_dir data/spark_checkpoints
+```
+
+In a second terminal, replay the online trace to Kafka:
+
+```powershell
+python script/run_kafka_producer.py --topic iot-storage-workload --parquet_file_path data/process_data/test_online_raw.parquet --playback_speed 10 --batch_size 5000 --max_records 50000
+```
+
+The Spark pipeline reads scalers from `data/scaler/scalers.json` and stores per-volume feature states and sequences in Redis. Check a volume with:
+
+```powershell
+python script/runr_test_helth_check.py --redis_host localhost --redis_port 6379 --volume_ids vol-001 vol-002
+```
+
+## 6. Dashboard and API
+
+Start the Streamlit dashboard from the repository root:
+
+```powershell
+python -m streamlit run src/dashboard/app.py
+```
+
+For the FastAPI service, install the optional packages above and run:
+
+```powershell
+python script/run_fast_api_endpoint.py
+```
+
+The API listens at `http://127.0.0.1:8000`; interactive endpoint documentation is available at `http://127.0.0.1:8000/docs`.
+
+## Stop Services
+
+```powershell
+docker compose down
+```
+
+Add `-v` only when intentionally deleting the persisted Docker volumes and their service data.

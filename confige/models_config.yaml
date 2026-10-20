@@ -1,0 +1,56 @@
+double_dqn:
+  pretrain_epochs: 5
+  accuracy_threshold: 0.9
+  batch_size: 256
+  epochs: 17
+  eval_batch_size: 4096
+  hidden_dim: 512
+  learning_rate: 6.224412404798366e-05
+  model_architecture: double_dqn
+  row_limit: 5444820
+  steps_per_epoch: 1000
+  train_path: data/process_data/train_features.pt
+  val_raw_limit: 14000
+  validation_path: data/process_data/val_features.pt
+dqn:
+  accuracy_threshold: 0.94
+  batch_size: 128
+  epochs: 19
+  eval_batch_size: 4096
+  hidden_dim: 128
+  learning_rate: 3.21095716442199e-05
+  model_architecture: dqn
+  row_limit: 5444820
+  steps_per_epoch: 1000
+  train_path: data/process_data/train_features.pt
+  val_raw_limit: 14000
+  validation_path: data/process_data/val_features.pt
+drqn:
+  accuracy_threshold: 0.91
+  batch_size: 128
+  epochs: 16
+  eval_batch_size: 4096
+  gamma: 0.99
+  hidden_dim: 256
+  learning_rate: 0.00038268622942378404
+  model_architecture: drqn
+  row_limit: 5444820
+  sequence_length: 12
+  steps_per_epoch: 1000
+  train_path: data/process_data/train_features.pt
+  val_raw_limit: 14000
+  validation_path: data/process_data/val_features.pt
+pure_lstm:
+  accuracy_threshold: 0.92
+  batch_size: 256
+  epochs: 18
+  eval_batch_size: 4096
+  hidden_dim: 256
+  learning_rate: 0.00044635100746826396
+  model_architecture: pure_lstm
+  row_limit: 5444820
+  sequence_length: 4
+  steps_per_epoch: 500
+  train_path: data/process_data/train_features.pt
+  val_raw_limit: 14000
+  validation_path: data/process_data/val_features.pt

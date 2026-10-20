@@ -1,0 +1,49 @@
+capacity_exponent: 4.0
+capacity_penalty_type: exponential
+capacity_penalty_weight: 0.5294022579637707
+capacity_threshold: 0.8
+cost_weight: 0.8220213208957223
+demote_prob: 0.45
+frequency_weight: 0.2
+initial_tier: 2
+initial_tier_occupancies:
+  - 0.1
+  - 0.2
+  - 0.3
+label_cost_weight: 1.931
+label_latency_weight: 0.0112
+latency_weight: 0.5642239601179954
+lower_capacity_threshold: 0.45
+max_tier_capacities:
+  - 10.0
+  - 20.0
+  - 80.0
+migration_penalty: 0.01
+mode: offline
+placement_capacity_ratio: 0.7
+promote_prob: 0.393
+rejected_migration_penalty: 4.0
+sequence_length: 12
+size_norm_scale: 8.0
+slo_latency_ms: 50
+slo_penalty: 5.0
+tier_backends:
+  - SSD/RAM local cache
+  - InfluxDB time-series store
+  - HDFS cold archive
+tier_cost:
+  - 1.8
+  - 0.8
+  - 0.3
+tier_count: 3
+tier_distance_penalty_weight: 0.3557217370229193
+tier_latency_ms:
+  - 5.0
+  - 15.0
+  - 25.0
+tier_names:
+  - Hot
+  - Warm
+  - Cold
+underutilization_penalty_weight: 0.06
+underutilization_threshold: 0.1

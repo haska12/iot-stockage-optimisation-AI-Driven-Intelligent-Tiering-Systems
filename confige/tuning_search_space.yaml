@@ -1,0 +1,173 @@
+# ==============================================================================
+# Hyperparameter search space for tune_hyperparameters.py
+# ==============================================================================
+# Edit this file to change what gets tuned and over what range - no need to
+# touch the python script for routine changes.
+#
+# Every parameter entry supports:
+#   type: "float" | "int" | "categorical"
+#   low / high      (float/int types)
+#   log: true/false (float/int types - sample on a log scale, good for
+#                    learning rates, weights that span orders of magnitude)
+#   step            (int type only - optional grid step)
+#   choices: [...]  (categorical type)
+#
+# Ranges below were centered on the current values in agent_config.yaml /
+# models_config.yaml / env_config.yaml, widened using the commented-out
+# alternates already sitting in those files (they show this project has been
+# hand-tuned before, so those alternates are good priors for plausible bounds).
+
+# ------------------------------------------------------------------------
+# Per-model overrides written into models_config.yaml[<model>]
+# Only include a key here for a model if that model actually reads it.
+# ------------------------------------------------------------------------
+model_params:
+  drqn:
+    learning_rate:
+      type: float
+      low: 0.00008
+      high: 0.0012
+      log: true
+    hidden_dim:
+      type: categorical
+      choices: [256, 384, 512, 768]
+    batch_size:
+      type: categorical
+      choices: [128, 256, 512, 1024]
+    gamma:
+      type: float
+      low: 0.95
+      high: 0.999
+
+  double_dqn:
+    learning_rate:
+      type: float
+      low: 0.000003
+      high: 0.0005
+      log: true
+    hidden_dim:
+      type: categorical
+      choices: [64, 128, 256, 384]
+    batch_size:
+      type: categorical
+      choices: [128, 256, 512, 1024]
+    gamma:
+      type: float
+      low: 0.95
+      high: 0.999
+
+  dqn:
+    learning_rate:
+      type: float
+      low: 0.00005
+      high: 0.002
+      log: true
+    hidden_dim:
+      type: categorical
+      choices: [128, 256, 384, 512]
+    batch_size:
+      type: categorical
+      choices: [128, 256, 512, 1024]
+    gamma:
+      type: float
+      low: 0.95
+      high: 0.999
+
+  pure_lstm:
+    learning_rate:
+      type: float
+      low: 0.0001
+      high: 0.005
+      log: true
+    hidden_dim:
+      type: categorical
+      choices: [64, 128, 256, 384]
+    batch_size:
+      type: categorical
+      choices: [128, 256, 512, 1024]
+    # no gamma: this is the supervised/non-RL model.
+
+# ------------------------------------------------------------------------
+# Global agent_config.yaml keys. "applies_to" restricts which model
+# architectures get these sampled (others keep the file's base value).
+# These are mostly DRQN-specific (PER + behavior cloning + target network).
+# ------------------------------------------------------------------------
+agent_params:
+  behavior_clone_weight:
+    applies_to: [drqn]
+    type: float
+    low: 0.05
+    high: 0.5
+
+  bc_target_fraction:
+    applies_to: [drqn]
+    type: float
+    low: 0.05
+    high: 0.4
+
+  pretrain_epochs:
+    applies_to: [drqn]
+    type: int
+    low: 1
+    high: 8
+
+  cold_exploration_probability:
+    applies_to: [drqn]
+    type: float
+    low: 0.005
+    high: 0.15
+    log: true
+
+  priority_alpha:
+    applies_to: [drqn, double_dqn]
+    type: float
+    low: 0.2
+    high: 0.9
+
+  priority_beta:
+    applies_to: [drqn, double_dqn]
+    type: float
+    low: 0.2
+    high: 0.8
+
+  target_update_interval:
+    applies_to: [drqn, double_dqn, dqn]
+    type: categorical
+    choices: [100, 250, 500, 1000]
+
+# ------------------------------------------------------------------------
+# env_config.yaml reward-shaping weights. Off by default (--tune-env to
+# enable) since these change the reward/label definition shared by every
+# model, not a single model's architecture. Ranges below bracket the
+# commented-out alternates already present in env_config.yaml.
+# ------------------------------------------------------------------------
+env_params:
+  cost_weight:
+    type: float
+    low: 0.15
+    high: 2.2
+
+  latency_weight:
+    type: float
+    low: 0.01
+    high: 0.15
+
+  capacity_penalty_weight:
+    type: float
+    low: 0.3
+    high: 1.3
+
+  tier_distance_penalty_weight:
+    type: float
+    low: 0.5
+    high: 4.5
+
+  label_cost_weight:
+    type: float
+    low: 0.8
+    high: 2.2
+
+  label_latency_weight:
+    type: float
+    low: 0.008
+    high: 0.15

@@ -1,0 +1,6 @@
+url: http://localhost:8086
+token: drqn-token
+org: drqn
+bucket: metrics
+measurement: storage_tiering_metrics
+connect_timeout_ms: 1500

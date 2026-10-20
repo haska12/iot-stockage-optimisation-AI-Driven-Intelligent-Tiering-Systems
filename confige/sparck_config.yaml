@@ -1,0 +1,9 @@
+#needed  jasrs for sparck and kafka to work "put the where they exist hier"
+jars_dir: "d:/big data/pfe/app-v2/jars"
+#list of the files
+#commons-pool2-2.11.1.jar
+#kafka-clients-3.4.1.jar
+#spark-sql-kafka-0-10_2.12-3.5.1.jar
+#spark-token-provider-kafka-0-10_2.12-3.5.1.jar
+#download from
+

@@ -1,0 +1,63 @@
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.pytype/
+.ipynb_checkpoints/
+
+# Local Python environments
+.venv/
+venv/
+env/
+ENV/
+
+# Test and coverage output
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+
+# Local secrets and credentials
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+
+# OS and editor temporary files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*.tmp
+*.log
+
+# Large local input datasets and generated feature datasets
+/data/raw_data/
+/data/raw_data_ziped/
+/data/process_data/
+/data/hot/
+/data/scaler/scalers.json
+
+# Generated model weights and cached training labels
+/checkpoints/*.pt
+/models/*.pt
+*.target_actions.json
+
+# Generated experiment metrics and run artifacts
+/metrics/*.jsonl
+/metrics/online_runs/
+/metrics/saved/
+/metrics/configs/
+/mlruns/
+
+# Local service databases and Spark state
+/db/*
+/spark-warehouse/
+metastore_db/
+
+# Root-level archive copies
+/*.zip

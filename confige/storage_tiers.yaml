@@ -1,0 +1,24 @@
+#tiers storege list
+# NOTE: per-tier $ cost lives in confige/env_config.yaml (tier_cost) -- that is
+# the single source of truth the RL reward and the training-time cost model
+# both read. This file previously duplicated cost figures (cost_per_mb /
+# COST_PER_MB, with inconsistent key casing) that were never read by any code
+# and did not agree with env_config.yaml's numbers. Removed to avoid the two
+# definitions drifting apart again; add cost fields back here only if you
+# wire them into code that actually consumes them.
+
+hot:
+  tier: 0
+  name: Hot
+  backend: SSD/RAM local cache
+  local_dir: data/hot
+warm:
+  tier: 1
+  name: Warm
+  backend: InfluxDB time-series store
+  measurement: warm_storage
+cold:
+  tier: 2
+  name: Cold
+  backend: HDFS cold archive
+  hdfs_dir: /drqn-storage/cold
