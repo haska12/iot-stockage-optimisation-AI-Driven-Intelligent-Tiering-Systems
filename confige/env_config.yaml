@@ -11,7 +11,7 @@ initial_tier_occupancies:
   - 0.3
 label_cost_weight: 1.931
 label_latency_weight: 0.0112
-latency_weight: 0.5642239601179954
+latency_weight: 0.7642239601179954 #0.5642239601179954
 lower_capacity_threshold: 0.45
 max_tier_capacities:
   - 10.0

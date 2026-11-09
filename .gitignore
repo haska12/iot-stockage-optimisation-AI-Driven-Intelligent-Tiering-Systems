@@ -61,3 +61,6 @@ metastore_db/
 
 # Root-level archive copies
 /*.zip
+
+/raport/
+

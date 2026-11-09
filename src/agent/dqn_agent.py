@@ -3,7 +3,7 @@ from __future__ import annotations
 import random
 from pathlib import Path
 import sys
-from typing import Any, Tuple
+from typing import Any, Callable, Tuple
 
 import numpy as np
 import torch
@@ -348,7 +348,13 @@ class DQNAgent:
         mask[tier + 1] = False
         return mask
 
-    def evaluate_states(self, val_states: Any, seq_len: int = 1, limit: int | None = None) -> dict[str, Any]:
+    def evaluate_states(
+        self,
+        val_states: Any,
+        seq_len: int = 1,
+        limit: int | None = None,
+        progress_callback: Callable[[float], None] | None = None,
+    ) -> dict[str, Any]:
         from src.utils.classification_metrics import macro_scores, recommended_tier_from_state
         from src.utils.metrics import (
             aggregate_episode_metrics,
@@ -372,8 +378,11 @@ class DQNAgent:
 
         self.model.eval()
         with torch.no_grad():
+            if progress_callback:
+                progress_callback(0.0)
             q_batch = self.model(last_state_batch)
 
+        progress_interval = max(1, evaluation_count // 100)
         for i in range(evaluation_count):
             last_state = last_state_batch[i]
             real_np = last_state.detach().cpu().numpy()
@@ -390,6 +399,10 @@ class DQNAgent:
             class_pairs.append((rec_tier, tier))
             selected_actions.append(int(action))
             total_reward += reward
+            if progress_callback and (
+                (i + 1) % progress_interval == 0 or i + 1 == evaluation_count
+            ):
+                progress_callback(0.95 * (i + 1) / max(1, evaluation_count))
 
         scores = macro_scores(class_pairs)
         scores["average_reward"] = total_reward / max(1, len(class_pairs))
@@ -450,6 +463,8 @@ class DQNAgent:
         scores["dataset_capacity_pressure_pct"] = dataset_occupancy
         scores["occupancy_evaluation"] = "predicted tier placements"
         scores["occupancy_evaluation_steps"] = evaluation_count
+        if progress_callback:
+            progress_callback(1.0)
         return scores
 
     def save(self, path: str | Path) -> None:

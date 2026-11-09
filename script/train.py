@@ -5,6 +5,8 @@ import hashlib
 import json
 import os
 import random
+import re
+import shutil
 import sys
 import time
 from collections import Counter
@@ -17,13 +19,14 @@ from tqdm import trange
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from src.agent.factory import MODEL_CHOICES, build_agent, checkpoint_path
+from src.agent.factory import MODEL_CHOICES, build_agent
 from src.data.tensor_dataset import load_tensor
 from src.storage.mongo_client import MongoLogger
 from src.tracking.mlflow_client import MLflowTracker
 from src.tracking.model_registry import ModelRegistryManager
 from src.utils.classification_metrics import macro_scores
-from src.utils.metrics import append_metric
+from src.utils.metrics import append_metric, register_model
+from src.utils.model_ids import make_model_id
 from src.utils.yaml_func import load_merged_agent_config, load_yaml
 
 
@@ -33,12 +36,41 @@ def parse_args():
     parser.add_argument("--val", default=None)
     parser.add_argument("--max-steps", type=int, default=None)
     parser.add_argument("--epochs", type=int, default=None)
-    parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument(
+        "--train-limit", "--limit", dest="train_limit", type=int, default=0,
+        help="Maximum ordered training rows (0 = use the full training tensor).",
+    )
+    parser.add_argument(
+        "--val-limit", type=int, default=None,
+        help="Maximum validation rows sampled across the full tensor "
+        "(omitted = configured validation_limit; 0 = use every row).",
+    )
     parser.add_argument("--model", choices=MODEL_CHOICES, default="drqn")
+    parser.add_argument(
+        "--model-id",
+        default=None,
+        help="Model ID and save name. Defaults to an architecture/timestamp ID.",
+    )
+    parser.add_argument(
+        "--save-destination",
+        choices=("Local Only", "MLflow Only", "Both"),
+        default="Local Only",
+        help="Where to save the final model. Metrics are always written locally.",
+    )
     parser.add_argument("--no-mongo", action="store_true")
-    parser.add_argument("--no-mlflow", action="store_true", help="Disable MLflow experiment tracking/registry.")
-    parser.add_argument("--accuracy-threshold", type=float, default=0.90, help="Accuracy threshold from 0.0 to 1.0.")
-    parser.add_argument("--early-stop-threshold",type=float ,default=0.92,help="threshold to stop early to prevant overftting from 0.0 to 1.0")
+    parser.add_argument(
+        "--no-mlflow", action="store_true",
+        help="Disable MLflow. Overrides --save-destination and uses Local Only.",
+    )
+    parser.add_argument(
+        "--accuracy-threshold", type=float, default=None,
+        help="Accuracy threshold from 0.0 to 1.0 (defaults to the model configuration).",
+    )
+    parser.add_argument("--pretrain-epochs", type=int, default=None)
+    parser.add_argument("--min-td-epochs", type=int, default=3)
+    parser.add_argument("--confirm-epochs", type=int, default=3)
+    parser.add_argument("--patience", type=int, default=10)
+    parser.add_argument("--replay-refresh-size", type=int, default=None)
     parser.add_argument(
         "--no-promote",
         action="store_true",
@@ -122,10 +154,24 @@ def build_target_action_indices(states: torch.Tensor, env_config: dict) -> dict[
 
 def main() -> int:
     args = parse_args()
+    if args.train_limit < 0:
+        raise ValueError("--train-limit must be zero (all rows) or a positive integer")
+    if args.val_limit is not None and args.val_limit < 0:
+        raise ValueError("--val-limit must be zero (all rows) or a positive integer")
+    if args.min_td_epochs < 0:
+        raise ValueError("--min-td-epochs must be zero or a positive integer")
+    if args.confirm_epochs < 1:
+        raise ValueError("--confirm-epochs must be at least 1")
+    if args.patience < 1:
+        raise ValueError("--patience must be at least 1")
     if not 0.0 <= args.min_slo_compliance <= 1.0:
         raise ValueError("--min-slo-compliance must be between 0 and 1")
-    if not 0.0 <= args.accuracy_threshold <= 1.0:
+    if args.accuracy_threshold is not None and not 0.0 <= args.accuracy_threshold <= 1.0:
         raise ValueError("--accuracy-threshold must be between 0 and 1")
+
+    model_id = args.model_id or make_model_id(args.model)
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", model_id):
+        raise ValueError("--model-id may contain only letters, numbers, '.', '_' and '-'")
 
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -136,10 +182,36 @@ def main() -> int:
     args.val = args.val or agent_config.get("validation_path", "data/process_data/val_features.pt")
     args.max_steps = args.max_steps or agent_config.get("steps_per_epoch", 1000)
     args.epochs = args.epochs or agent_config.get("epochs", 1)
-    if args.limit is None:
-        args.limit = agent_config.get("row_limit")
+    args.train_limit = args.train_limit or None
+    if args.val_limit is None:
+        args.val_limit = int(agent_config.get("validation_limit", 0))
+    args.val_limit = args.val_limit or None
+    args.accuracy_threshold = (
+        args.accuracy_threshold
+        if args.accuracy_threshold is not None
+        else float(agent_config.get("accuracy_threshold", 0.91))
+    )
+    pretrain_epochs = (
+        args.pretrain_epochs
+        if args.pretrain_epochs is not None
+        else int(agent_config.get("pretrain_epochs", 8))
+    )
+    replay_refresh_size = (
+        args.replay_refresh_size
+        if args.replay_refresh_size is not None
+        else int(agent_config.get("replay_refresh_size", 10000))
+    )
+    if pretrain_epochs < 0:
+        raise ValueError("--pretrain-epochs must be zero or a positive integer")
+    if replay_refresh_size < 2000:
+        raise ValueError("--replay-refresh-size must be at least 2000")
+    save_destination = "Local Only" if args.no_mlflow else args.save_destination
+    steps_per_epoch = max(1, args.max_steps)
+    refresh_request = max(2000, replay_refresh_size, steps_per_epoch)
+    agent_config["replay_size"] = max(int(agent_config.get("replay_size", 50000)), 5 * refresh_request)
     agent_config["exploration_epsilon"] = args.init_epsilon
     agent_config["min_epsilon"] = args.min_epsilon
+    agent_config["pretrain_epochs"] = pretrain_epochs
     if args.init_bc_weight is None:
         args.init_bc_weight = float(agent_config.get("behavior_clone_weight", 0.5))
     env_config = load_yaml("confige/env_config.yaml")
@@ -156,8 +228,8 @@ def main() -> int:
     seq_len = int(agent_config["sequence_length"])
     batch_size = int(agent_config["batch_size"])
 
-    train_states = load_tensor(args.train, limit=args.limit, mode="normal", seed=args.seed)
-    print(f"Train tensor shape (full ordered sequence mode): {train_states.size()}")
+    train_states = load_tensor(args.train, limit=args.train_limit, mode="normal", seed=args.seed)
+    print(f"Train tensor shape (ordered sequence mode): {train_states.size()}")
 
     target_index_path = Path(args.train).with_suffix(".target_actions.json")
     train_stat = Path(args.train).stat()
@@ -205,6 +277,14 @@ def main() -> int:
         agent.set_bc_class_weights(action_counts)
         print(f"BC class weights (from global target distribution): {agent.bc_class_weights.tolist()}")
 
+    candidate_pool: dict[int, torch.Tensor] = {}
+    for action in range(4):
+        candidates = np.asarray(target_action_indices.get(action, []), dtype=np.int64)
+        candidates = candidates[
+            (candidates >= seq_len - 1) & (candidates + 1 < len(train_states))
+        ]
+        candidate_pool[action] = torch.from_numpy(candidates)
+
     total_samples = sum(action_counts.values())
     if total_samples > 0:
         action_percentages = [round((action_counts[a] / total_samples) * 100, 2) for a in range(4)]
@@ -218,29 +298,31 @@ def main() -> int:
     if missing_target_actions:
         print(
             "WARNING: ordered training prefix has no target actions "
-            f"{missing_target_actions}; increase --limit or use a source split "
+            f"{missing_target_actions}; increase --train-limit or use a source split "
             "covering the full timeline before training."
         )
         if args.model == "drqn":
             raise ValueError(
                 "DRQN training requires all action targets to be present. "
                 f"Missing actions: {missing_target_actions}. "
-                "Increase --limit or verify label formulas until the dataset contains all target actions."
+                "Increase --train-limit or verify label formulas until the dataset contains all target actions."
             )
 
     best_selection = (float("-inf"), float("-inf"))
     best_epoch: int | None = None
-    checkpoint = checkpoint_path(agent_config, args.model)
+    checkpoint = Path("checkpoints") / f"{model_id}.pt"
+    final_model_path = Path("models") / f"{model_id}.pt"
+    checkpoint.parent.mkdir(parents=True, exist_ok=True)
+    final_model_path.parent.mkdir(parents=True, exist_ok=True)
 
-    validation_limit = max(1, int(agent_config.get("validation_limit", 90000)))
     validation_pool = load_tensor(args.val, mode="normal", limit=None, seed=args.seed)
     total_val_rows = len(validation_pool)
 
-    if validation_limit >= total_val_rows:
+    if args.val_limit is None or args.val_limit >= total_val_rows:
         selection_states = validation_pool
     else:
         chunk_size = max(1000, seq_len * 16)
-        num_chunks = max(1, validation_limit // chunk_size)
+        num_chunks = max(1, args.val_limit // chunk_size)
         stride = max(chunk_size, total_val_rows // num_chunks)
 
         selected_indices = []
@@ -250,10 +332,11 @@ def main() -> int:
                 start = 0
             end = min(start + chunk_size, total_val_rows)
             selected_indices.extend(range(start, end))
-            if len(selected_indices) >= validation_limit:
+            if len(selected_indices) >= args.val_limit:
                 break
 
-        selection_states = validation_pool[torch.tensor(selected_indices[:validation_limit], dtype=torch.long)]
+        selection_states = validation_pool[torch.tensor(selected_indices[:args.val_limit], dtype=torch.long)]
+    del validation_pool
 
     print(f"Validation tensor shape (contiguous sequence mode): {selection_states.size()}")
 
@@ -269,8 +352,6 @@ def main() -> int:
     majority_macro_f1 = macro_scores([(label, majority_tier) for label in validation_labels])["f1_score"]
     required_accuracy = max(args.accuracy_threshold, majority_baseline + args.min_accuracy_improvement)
     required_f1 = majority_macro_f1 + args.min_f1_improvement
-    early_stop_threshold=args.early_stop_threshold or 0.92
-
     print(
         f"Checkpoint accuracy gate: target threshold >= {args.accuracy_threshold:.4f} "
         f"(effective required >= {required_accuracy:.4f}, baseline={majority_baseline:.4f}); "
@@ -278,24 +359,55 @@ def main() -> int:
         f"(required > {required_f1:.4f})"
     )
 
-    tracker = MLflowTracker(mlflow_config, enabled=not args.no_mlflow)
+    tracker = MLflowTracker(
+        mlflow_config,
+        enabled=save_destination in ("MLflow Only", "Both"),
+    )
+    if save_destination == "MLflow Only" and not tracker.is_active:
+        raise RuntimeError("MLflow Only was requested, but MLflow is unavailable.")
+    if save_destination == "Both" and not tracker.is_active:
+        print("MLflow is unavailable; continuing with the local final model and metrics.")
     registry = ModelRegistryManager(tracker)
 
-    steps_per_epoch = max(1, args.max_steps)
-    pretrain_epochs = int(agent_config.get("pretrain_epochs", 3))
     refresh_chunk = min(
         len(train_states),
-        max(2000, int(agent_config.get("replay_refresh_size", steps_per_epoch))),
+        refresh_request,
     )
 
     total_start_time = time.time()
+    best_fallback = (float("-inf"), float("-inf"))
+    fallback_epoch: int | None = None
+    stagnant_epochs = 0
+    f1_history: list[float] = []
+    best_smoothed_f1 = float("-inf")
+    target_hits = 0
+    min_stop_epoch = pretrain_epochs + args.min_td_epochs
+    completed_epochs = 0
+    if min_stop_epoch >= args.epochs:
+        print(
+            "Early stopping cannot trigger because epochs must be greater than "
+            "pretrain epochs + min TD epochs."
+        )
 
-    with tracker.start_run(agent_type=args.model, dataset_split="train", run_name=f"{args.model}-train") as run:
+    with tracker.start_run(
+        agent_type=args.model,
+        dataset_split="train",
+        run_name=model_id,
+        tags={"model_id": model_id},
+    ) as run:
         run.log_params({
             **agent_config,
             "epochs": args.epochs,
             "max_steps": args.max_steps,
             "accuracy_threshold": args.accuracy_threshold,
+            "model_id": model_id,
+            "train_limit": args.train_limit if args.train_limit is not None else "all",
+            "val_limit": args.val_limit if args.val_limit is not None else "all",
+            "save_destination": save_destination,
+            "min_td_epochs": args.min_td_epochs,
+            "confirm_epochs": args.confirm_epochs,
+            "patience": args.patience,
+            "replay_refresh_size": refresh_request,
         })
 
         for epoch in range(1, args.epochs + 1):
@@ -327,12 +439,8 @@ def main() -> int:
             refresh_per_action = max(1, refresh_chunk // 4)
             refresh_sequences: list[tuple[np.ndarray, np.ndarray, int]] = []
             for target_action in range(4):
-                candidates = [
-                    index for index in target_action_indices.get(target_action, [])
-                    if index >= seq_len - 1 and index + 1 < len(train_states)
-                ]
-                if candidates:
-                    candidate_tensor = torch.tensor(candidates, dtype=torch.long)
+                candidate_tensor = candidate_pool[target_action]
+                if len(candidate_tensor) > 0:
                     sampled = candidate_tensor[torch.randint(len(candidate_tensor), (refresh_per_action,))]
                     for end_index in sampled.tolist():
                         start_index = end_index - seq_len + 1
@@ -376,6 +484,11 @@ def main() -> int:
 
             metrics.update(
                 {
+                    "model_id": model_id,
+                    "architecture": args.model,
+                    "train_limit": args.train_limit,
+                    "val_limit": args.val_limit,
+                    "save_destination": save_destination,
                     "epoch": epoch,
                     "step": getattr(agent, "train_steps", 0),
                     "loss": last_loss,
@@ -389,7 +502,6 @@ def main() -> int:
                 }
             )
 
-            metric_path = append_metric("train", args.model, metrics)
             selection = (f1_score, float(metrics.get("average_reward", float("-inf"))))
 
             eligible = (
@@ -402,9 +514,6 @@ def main() -> int:
                 best_selection = selection
                 best_epoch = epoch
                 agent.save(checkpoint)
-                if accuracy>= early_stop_threshold :
-                    print(f" train stoped early {early_stop_threshold} epoch {epoch}: acc={accuracy:.4f}, f1={f1_score:.4f}, reward={selection[1]:.5f} ")
-                    break
                 print(f"Saved eligible best checkpoint from epoch {epoch}: acc={accuracy:.4f}, f1={f1_score:.4f}, reward={selection[1]:.5f}")
             elif not eligible:
                 reasons = []
@@ -415,6 +524,33 @@ def main() -> int:
                 if f1_score <= required_f1:
                     reasons.append(f"macro-F1 {f1_score:.4f} <= required {required_f1:.4f}")
                 print("Checkpoint rejected: " + "; ".join(reasons))
+
+            if best_epoch is None and selection > best_fallback:
+                best_fallback = selection
+                fallback_epoch = epoch
+                agent.save(checkpoint)
+
+            f1_history.append(f1_score)
+            smoothed_f1 = float(np.mean(f1_history[-3:]))
+            if smoothed_f1 > best_smoothed_f1 + 1e-3:
+                best_smoothed_f1 = smoothed_f1
+                stagnant_epochs = 0
+            elif epoch > pretrain_epochs:
+                stagnant_epochs += 1
+            target_hits = target_hits + 1 if eligible and accuracy >= args.accuracy_threshold else 0
+            can_stop = epoch >= min_stop_epoch
+            stop_reason = None
+            if can_stop and target_hits >= args.confirm_epochs:
+                stop_reason = (
+                    f"Accuracy >= {args.accuracy_threshold} for {args.confirm_epochs} "
+                    f"consecutive epochs (Acc={accuracy:.4f})"
+                )
+            elif can_stop and stagnant_epochs >= args.patience:
+                stop_reason = f"No smoothed-F1 improvement for {args.patience} TD epochs"
+            if stop_reason:
+                metrics["early_stopped"] = True
+                metrics["stop_reason"] = stop_reason
+            metric_path = append_metric("train", model_id, metrics)
             
             if last_loss is not None:
                 print(
@@ -454,6 +590,7 @@ def main() -> int:
                 f1_score=f1_score,
                 slo_compliance_rate=slo_compliance,
             )
+            completed_epochs = epoch
 
             if not args.no_mongo:
                 try:
@@ -462,33 +599,46 @@ def main() -> int:
                     )
                 except Exception as exc:
                     print(f"Mongo train metric skipped: {exc}")
+            if stop_reason:
+                print(f"Early stopping after epoch {epoch}: {stop_reason}")
+                break
 
         total_elapsed = time.time() - total_start_time
         total_mins, total_secs = divmod(total_elapsed, 60)
         print(f"Total Training Time: {int(total_mins)}m {total_secs:.2f}s")
 
-        if best_epoch is not None:
+        selected_epoch = best_epoch if best_epoch is not None else fallback_epoch
+        if selected_epoch is not None:
             agent.load(checkpoint)
-            print(f"Reloaded best eligible checkpoint from epoch {best_epoch}.")
+            print(f"Reloaded selected checkpoint from epoch {selected_epoch}.")
         else:
-            print("No epoch met the SLO / accuracy checkpoint gate; no checkpoint will be saved or registered.")
+            raise RuntimeError("Training completed without producing a model checkpoint.")
 
+        shutil.copy2(checkpoint, final_model_path)
         final_metrics = agent.evaluate_states(selection_states, seq_len)
         final_metrics.update(
             {
-                "epoch": args.epochs,
+                "model_id": model_id,
+                "architecture": args.model,
+                "train_limit": args.train_limit,
+                "val_limit": args.val_limit,
+                "epoch": completed_epochs,
                 "step": getattr(agent, "train_steps", 0),
                 "accuracy": float(final_metrics.get("accuracy", 0.0)),
                 "precision": float(final_metrics.get("precision", 0.0)),
                 "recall": float(final_metrics.get("recall", 0.0)),
                 "f1_score": float(final_metrics.get("f1_score", 0.0)),
                 "slo_compliance_rate": 1.0 - float(final_metrics.get("slo_violation_rate", 0.0)),
-                "checkpoint": str(checkpoint) if best_epoch is not None else None,
-                "selected_epoch": best_epoch,
+                "checkpoint": None,
+                "model_path": str(final_model_path),
+                "selected_epoch": selected_epoch,
+                "best_epoch": selected_epoch,
+                "best_is_eligible": best_epoch is not None,
+                "save_destination": save_destination,
             }
         )
 
-        final_metric_path = append_metric("train_final", args.model, final_metrics)
+        final_metric_path = append_metric("train_final", model_id, final_metrics)
         print(f"Saved final train metrics: {final_metric_path}")
 
         run.log_metrics(
@@ -496,36 +646,65 @@ def main() -> int:
                 "final_average_reward": float(final_metrics.get("average_reward", 0.0)),
                 "final_slo_compliance_rate": float(final_metrics.get("slo_compliance_rate", 0.0)),
                 "final_total_storage_cost": float(final_metrics.get("total_storage_cost", 0.0)),
-                "best_f1_score": float(best_selection[0]) if best_epoch is not None else 0.0,
-                "best_reward": float(best_selection[1]) if best_epoch is not None else 0.0,
+                "best_f1_score": float(best_selection[0] if best_epoch is not None else best_fallback[0]),
+                "best_reward": float(best_selection[1] if best_epoch is not None else best_fallback[1]),
             }
         )
 
-        if best_epoch is not None:
-            run.log_pytorch_model(agent.model, checkpoint, artifact_path="model")
-            version = registry.register_model(args.model)
+        if tracker.is_active:
+            run.log_pytorch_model(agent.model, final_model_path, artifact_path="model")
+            version = registry.register_model(args.model, artifact_path="model")
             if version is not None and not args.no_promote:
                 registry.validate_and_promote(args.model, version, final_metrics)
+        else:
+            version = None
+
+        if save_destination == "MLflow Only" and version is not None:
+            final_model_path.unlink(missing_ok=True)
+            final_saved_path = "MLflow_Registry"
+        else:
+            final_saved_path = str(final_model_path)
+            if save_destination == "MLflow Only":
+                print("MLflow registration did not complete; retaining the local final model.")
+
+        register_model({
+            "model_id": model_id,
+            "architecture": args.model,
+            "checkpoint": str(checkpoint),
+            "model_path": final_saved_path,
+            "save_destination": save_destination,
+            "learning_rate": float(agent_config.get("learning_rate", 0.0)),
+            "batch_size": batch_size,
+            "hidden_dim": int(agent_config.get("hidden_dim", 0)),
+            "epochs": completed_epochs,
+            "training_time": time.time() - total_start_time,
+            "accuracy": float(final_metrics.get("accuracy", 0.0)),
+            "precision": float(final_metrics.get("precision", 0.0)),
+            "recall": float(final_metrics.get("recall", 0.0)),
+            "f1_score": float(final_metrics.get("f1_score", 0.0)),
+            "slo_compliance": float(final_metrics.get("slo_compliance_rate", 0.0)),
+        })
 
         if not args.no_mongo:
             try:
                 mongo = MongoLogger(load_yaml("confige/mongodb_config.yaml"))
                 mongo.insert_metric({"phase": "train_final", "model": args.model, **final_metrics})
-                if best_epoch is not None:
+                if selected_epoch is not None:
                     mongo.store_checkpoint(
                         checkpoint,
                         {
                             "model": args.model,
-                            "best_f1_score": best_selection[0],
-                            "best_reward": best_selection[1],
+                            "best_f1_score": best_selection[0] if best_epoch is not None else best_fallback[0],
+                            "best_reward": best_selection[1] if best_epoch is not None else best_fallback[1],
                             "steps": getattr(agent, "train_steps", 0),
                         },
                     )
             except Exception as exc:
                 print(f"Mongo checkpoint skipped: {exc}")
+        if checkpoint.exists():
+            checkpoint.unlink()
 
-    if best_epoch is not None:
-        print(f"Saved best eligible checkpoint: {checkpoint}")
+    print(f"Saved final model: {final_saved_path}")
     return 0
 
 

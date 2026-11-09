@@ -1,14 +1,13 @@
 # Setup and Run Guide
 
-This guide matches the current repository scripts and configuration. Run commands from the project root (`app-v2`). No `environment.yml` is checked in; create an environment directly from `requirements.txt`.
+This guide matches the current repository scripts and configuration. Run commands from the project root (`app-v2`) with the `DRQNAenv_v2` Conda environment activated.
 
 ## 1. Python Environment
 
-On Windows, create and activate a virtual environment, then install the declared requirements and packages used by optional scripts but not listed in `requirements.txt`:
+Activate the existing Conda environment, then install the declared requirements and packages used by optional scripts but not listed in `requirements.txt`:
 
 ```powershell
-py -m venv .venv
-.\.venv\Scripts\Activate.ps1
+conda activate DRQNAenv_v2
 python -m pip install --upgrade pip
 pip install -r requirements.txt pyarrow tqdm confluent-kafka fastapi uvicorn pymongo
 ```
@@ -23,7 +22,7 @@ python -c "import torch, pyspark, pyarrow; print('torch', torch.__version__); pr
 
 ## 2. Prepare Data
 
-Download the Tencent Cloud Virtual Disk Traces ZIP dataset and save it as `data/raw_data_ziped/Cloud_Disk_dataset.zip`. The extraction script reads disk load data from that archive, combines up to 10 million rows, and creates `data/raw_data/raw_10M_data.parquet` with a `volume_id` column. Run it from the repository root:
+Download the Tencent Cloud Virtual Disk Traces ZIP dataset and save it as `data/raw_data_ziped/Cloud_Disk_dataset.zip`. The extraction script reads disk load data from that archive, combines up to 10 million rows, and creates `data/raw_data/raw_10M_data.parquet`. It creates each row's `volume_id` from the corresponding ZIP member path under `Cloud_Disk_dataset/disk_load_data/` (replacing `/` with `__`), so the identifier represents the source disk file. Run it from the repository root:
 
 ```powershell
 python data/exploratory_data_analysis/extract_raw_data.py
@@ -52,13 +51,21 @@ The compose file exposes Kafka's host listener on port `29092` and advertises `l
 
 ## 4. Train and Evaluate
 
-Train from the generated tensor files. This example disables optional MongoDB and MLflow logging:
+Train from the generated tensor files. Omit the row-limit options (or set them to `0`) to use the full training and validation tensors:
+far too slow 30mint to epoch
 
 ```powershell
-python script/train.py --model drqn --epochs 5 --max-steps 1000 --limit 100000 --no-mongo --no-mlflow
+python script/train.py --model pure_lstm  --epochs 16 --max-steps 1000 --train-limit 0 --val-limit 400000 --save-destination "Both" --no-mongo
 ```
 
-The supported model choices are `drqn`, `dqn`, `double_dqn`, and `pure_lstm`. Training reads defaults from `confige/agent_config.yaml` and model-specific YAML configuration. Checkpoints are written under `checkpoints/` when a training epoch meets the configured evaluation gates.
+python script/train.py --model dqn --epochs 16 --max-steps 1000 --train-limit 0 --val-limit 100000 --save-destination "Both" --no-mongo
+faster
+
+```powershell
+python script/train.py --model dqn  --epochs 16 --max-steps 1000 --train-limit 0 --val-limit 400000 --save-destination "Local Only" --no-mongo
+```
+
+The supported model choices are `drqn`, `dqn`, `double_dqn`, and `pure_lstm`. Training reads defaults from `confige/agent_config.yaml` and model-specific YAML configuration. The selected final model is saved as `models/<Model-ID>.pt`; per-epoch and final metrics use that ID under `metrics/`. Use `--save-destination "MLflow Only"` or `"Both"` to control final-model storage. Early-stopping and replay options can be set with `--pretrain-epochs`, `--min-td-epochs`, `--confirm-epochs`, `--patience`, and `--replay-refresh-size`.
 
 Run offline evaluation only after a compatible checkpoint exists:
 

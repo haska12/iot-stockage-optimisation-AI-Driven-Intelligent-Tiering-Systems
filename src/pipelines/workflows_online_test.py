@@ -39,6 +39,50 @@ def _environment_signature(config: dict) -> dict:
     return {key: config.get(key) for key in ENV_SIGNATURE_KEYS}
 
 
+def _stage_volume_occupancy(
+    env: StorageTieringEnv,
+    tier: int,
+    item_units: float,
+    previous_units: float = 0.0,
+) -> bool:
+    """Replace a volume's existing allocation only when its current tier can fit it."""
+    available = max(0.0, float(env.tier_occupancies[tier]) - previous_units)
+    env.tier_occupancies[tier] = available
+    if available + item_units > env._placement_capacity(tier):
+        return False
+    env.tier_occupancies[tier] += item_units
+    return True
+
+
+def _capacity_fallback_action(
+    env: StorageTieringEnv,
+    action_mask: np.ndarray,
+    action: int,
+    current_tier: int,
+) -> tuple[int | None, bool]:
+    if 0 <= action < len(action_mask) and action_mask[action]:
+        return action, False
+
+    alternatives = [
+        candidate
+        for candidate in range(1, len(action_mask))
+        if action_mask[candidate]
+        and env._target_tier_for_action(candidate) != current_tier
+    ]
+    if alternatives:
+        action = max(
+            alternatives,
+            key=lambda candidate: (
+                env._placement_capacity(env._target_tier_for_action(candidate))
+                - float(env.tier_occupancies[env._target_tier_for_action(candidate)])
+            ),
+        )
+        return action, True
+    if action_mask[0]:
+        return 0, True
+    return None, True
+
+
 def _cfg(path: str) -> dict:
     try:
         return load_yaml(path)
@@ -380,7 +424,6 @@ def _start(cfg: dict) -> dict:
     if cfg.get("hidden_dim"):  # must match the hidden size used when the model was trained
         record["hidden_dim"] = int(cfg["hidden_dim"])
     agent, agent_config, env_config = load_saved_agent(record)
-    _create_topic(topic, cfg["partitions"])  # only after the model loaded, so a bad model leaves nothing behind
     if cfg["slo_ms"]:
         env_config = {**env_config, "slo_latency_ms": float(cfg["slo_ms"])}
     # Apply the capacities and initial occupancies chosen on the page. The env reads both from its config;
@@ -392,6 +435,9 @@ def _start(cfg: dict) -> dict:
         if len(occ_pct) != len(caps_eff) or any(not 0.0 <= float(p) <= 100.0 for p in occ_pct):
             raise ValueError(f"init_occ_pct must be {len(caps_eff)} values between 0 and 100, got {occ_pct}")
         env_config["initial_tier_occupancies"] = [float(p) / 100.0 * c for p, c in zip(occ_pct, caps_eff)]
+    env = StorageTieringEnv(env_config)
+    env.reset(seed=42)
+    _create_topic(topic, cfg["partitions"])  # only after the model and capacity config are validated
     ckpt = run_dir / "spark_checkpoint"
 
     from src.streaming import sparck_consumer as sc  # lazy: reads the jars folder on import
@@ -415,8 +461,6 @@ def _start(cfg: dict) -> dict:
     prod_thread.start()
 
     caps = env_config.get("max_tier_capacities", [10.0, 20.0, 80.0])
-    env = StorageTieringEnv(env_config)
-    env.reset(seed=42)
     return dict(
         store=store, infos=[], cfg=cfg, run_id=run_id, run_dir=str(run_dir), topic=topic, ckpt=str(ckpt),
         volume_id_prefix=volume_id_prefix,
@@ -430,7 +474,9 @@ def _start(cfg: dict) -> dict:
         train_stats=_train_stats(env_config), live_feats=[],
         rows=[], pairs=[], reward_sum=0.0, slo=0, mig=0, decisions=0, cost_sum=0.0, lat_sum=0.0,
         baseline_tiers=[{"cost_sum": 0.0, "lat_sum": 0.0, "count": 0} for _ in TIER_NAMES],
-        tier_counts=[0, 0, 0], capacity_rejections=0, log=[], finished=False, reason="", summary=None, saved_msg="")
+        tier_counts=[0, 0, 0], capacity_rejections=0, placement_fallbacks=0,
+        placement_error=None,
+        log=[], finished=False, reason="", summary=None, saved_msg="")
 
 
 def _poll(s: dict) -> dict:
@@ -474,43 +520,80 @@ def _poll(s: dict) -> dict:
         real = seq[-1].numpy()
         item_units = max(0.0, float(real[2]) * env.size_norm_scale)
 
-        # Keep the run's occupancy ledger across decisions. Existing volumes
-        # are already accounted for, so adjust their allocation if disk size
-        # changed since the last state update.
-        if prev:
-            previous_units = max(0.0, float(prev[2][2]) * env.size_norm_scale)
-            env.tier_occupancies[cur_tier] = max(
-                0.0, env.tier_occupancies[cur_tier] + item_units - previous_units
-            )
-
-        if not prev:
-            # Register a newly observed volume in its source tier before a first-step migration.
-            # StorageTieringEnv.step() then moves these units from source to destination.
-            env.tier_occupancies[cur_tier] += item_units
+        # Stage a new or resized allocation only if the source tier can admit it.
+        # If it cannot, the model may still migrate it to another feasible tier.
+        previous_units = (
+            max(0.0, float(prev[2][2]) * env.size_norm_scale) if prev else 0.0
+        )
+        source_fits = _stage_volume_occupancy(
+            env, cur_tier, item_units, previous_units
+        )
 
         # Same protocol as the agents' evaluate_states(): the env is gym-style (step(action)),
         # so inject this volume's real latest state and its current tier, then step.
         env._state_buffer[-1] = real
         env.current_tier = cur_tier
         mask = env.get_action_mask().astype(bool)
-        if not prev:
-            # The source-tier allocation is already in the ledger; NOOP must fit its placement cap.
-            if env.tier_occupancies[cur_tier] > env._placement_capacity(cur_tier):
-                mask[0] = False
-        elif env.tier_occupancies[cur_tier] > env._placement_capacity(cur_tier):
-            # A volume can grow after placement. Do not let NOOP preserve an
-            # allocation that now exceeds the tier's configured placement cap.
+        if not source_fits:
             mask[0] = False
         if not mask.any():
             s["capacity_rejections"] += 1
-            # Keep the observed placement in the ledger even when every action is rejected.
-            s["vol_place"][vol] = (cur_tier, size_gb, seq[-1].tolist())
-            continue
+            # Restore a prior allocation if an updated volume cannot fit anywhere.
+            if prev:
+                env.tier_occupancies[cur_tier] += previous_units
+            occupancy = ", ".join(
+                f"{TIER_NAMES[tier]} {float(env.tier_occupancies[tier]):.3f}/"
+                f"{env._placement_capacity(tier):.3f}"
+                for tier in range(env.tier_count)
+            )
+            s["placement_error"] = (
+                f"No tier has enough placement capacity for volume {vol} "
+                f"({item_units:.3f} env units). Current occupancy/placement limit: "
+                f"{occupancy}. The online test was stopped."
+            )
+            s["producer"].stop_event.set()
+            s["log"].append(s["placement_error"])
+            break
 
         t_inf = time.perf_counter()
         action, _, _ = s["agent"].act(seq, hidden=None, action_mask=mask)  # full sequence given -> fresh hidden
         inf_ms = (time.perf_counter() - t_inf) * 1000.0
-        _, reward, _, _, info = env.step(int(action))
+        action, used_fallback = _capacity_fallback_action(
+            env, mask, int(action), cur_tier
+        )
+        if used_fallback:
+            s["placement_fallbacks"] += 1
+        if action is None:
+            s["capacity_rejections"] += 1
+            s["placement_error"] = (
+                f"No tier has enough placement capacity for volume {vol} "
+                f"({item_units:.3f} env units). The online test was stopped."
+            )
+            s["producer"].stop_event.set()
+            s["log"].append(s["placement_error"])
+            break
+        if not source_fits:
+            # step() removes this volume from its source tier during migration.
+            # Stage it only for the synchronous step so other source allocations
+            # are not accidentally deducted when this volume was not admitted.
+            env.tier_occupancies[cur_tier] += item_units
+        _, reward, _, _, info = env.step(action)
+
+        if info.get("status") == "REJECTED_TIER_FULL":
+            s["capacity_rejections"] += 1
+            env.tier_occupancies[cur_tier] = max(
+                0.0, env.tier_occupancies[cur_tier] - item_units
+            )
+            if prev:
+                env.tier_occupancies[cur_tier] += previous_units
+            rejected_tier = int(info.get("rejected_target_tier", cur_tier))
+            s["placement_error"] = (
+                f"{TIER_NAMES[rejected_tier]} rejected volume {vol} despite an available-tier "
+                "placement decision. The online test was stopped to avoid silently losing data."
+            )
+            s["producer"].stop_event.set()
+            s["log"].append(s["placement_error"])
+            break
 
         tier = int(info.get("tier", action))
 
@@ -626,6 +709,8 @@ def _finish(s: dict, reason: str) -> None:
         "decisions": s["decisions"], "average_reward": s["reward_sum"] / d,
         "skipped_cold_start": s.get("skipped_cold", 0), "pipeline_current_tier_values": s.get("raw_tier_feat", {}),
         "capacity_rejections": s.get("capacity_rejections", 0),
+        "placement_fallbacks": s.get("placement_fallbacks", 0),
+        "placement_error": s.get("placement_error"),
         "distinct_volumes": len(s["vol_place"]),
         "distinct_volume_data_gb": total_gb,
         "avg_latency_ms": s["lat_sum"] / max(1, s["lat_n"]), "avg_inference_ms": float(np.mean(s.get("inf_ms", [0.0]))),

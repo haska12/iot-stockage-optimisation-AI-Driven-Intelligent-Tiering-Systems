@@ -42,11 +42,11 @@ drqn:
   validation_path: data/process_data/val_features.pt
 pure_lstm:
   accuracy_threshold: 0.92
-  batch_size: 256
+  batch_size: 512 #256
   epochs: 18
   eval_batch_size: 4096
   hidden_dim: 256
-  learning_rate: 0.00044635100746826396
+  learning_rate: 0.00012635100746826396
   model_architecture: pure_lstm
   row_limit: 5444820
   sequence_length: 4

@@ -116,6 +116,15 @@ class StorageTieringEnv(gym.Env):
         self.placement_capacity_ratio = float(
             cfg.get("placement_capacity_ratio", self.capacity_threshold)
         )
+        if not 0.0 <= self.placement_capacity_ratio <= 1.0:
+            raise ValueError("placement_capacity_ratio must be between 0 and 1.")
+        if np.any(
+            self.initial_tier_occupancies
+            > self.max_tier_capacities * self.placement_capacity_ratio
+        ):
+            raise ValueError(
+                "Initial tier occupancy exceeds the configured placement capacity."
+            )
 
         # Re-balanced Reward Weights
         self.cost_weight = float(cfg.get("cost_weight", 0.25))

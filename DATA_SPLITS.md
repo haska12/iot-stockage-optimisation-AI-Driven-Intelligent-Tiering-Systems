@@ -4,9 +4,10 @@ This document describes the implementation in `data/processed_data/clean_procees
 
 ## Input and Execution
 
-Run from the repository root. The script reads `data/raw_data/raw_10M_data.parquet` and requires timestamp, read/write IOPS, and disk-usage data. Preserve `volume_id` in the trace: when present, rolling frequency and last-access recency are computed independently for each volume, matching the streaming feature pipeline.
+Activate the `DRQNAenv_v2` Conda environment and run from the repository root. The script reads `data/raw_data/raw_10M_data.parquet` and requires timestamp, read/write IOPS, and disk-usage data. Preserve `volume_id` in the trace: when present, rolling frequency and last-access recency are computed independently for each volume, matching the streaming feature pipeline.
 
 ```powershell
+conda activate DRQNAenv_v2
 python data/processed_data/clean_procees_data.py
 ```
 

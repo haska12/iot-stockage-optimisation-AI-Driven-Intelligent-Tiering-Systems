@@ -3,7 +3,7 @@ from __future__ import annotations
 import random
 from pathlib import Path
 import sys
-from typing import Any, Tuple
+from typing import Any, Callable, Tuple
 
 import numpy as np
 import torch
@@ -157,7 +157,13 @@ class PureLSTMAgent:
             action = self._masked_argmax(logits, action_mask)
         return action, new_hidden, 0.0
 
-    def evaluate_states(self, val_states: Any, seq_len: int = 5, limit: int | None = None) -> dict[str, Any]:
+    def evaluate_states(
+        self,
+        val_states: Any,
+        seq_len: int = 5,
+        limit: int | None = None,
+        progress_callback: Callable[[float], None] | None = None,
+    ) -> dict[str, Any]:
         from src.utils.metrics import aggregate_episode_metrics
 
         env = StorageTieringEnv(self.env_config)
@@ -172,6 +178,9 @@ class PureLSTMAgent:
             available_count = len(val_states)
         evaluation_count = available_count if limit is None else min(available_count, limit)
 
+        if progress_callback:
+            progress_callback(0.0)
+        progress_interval = max(1, evaluation_count // 100)
         for i in range(evaluation_count):
             seq = val_states[i : i + seq_len] if getattr(val_states, "ndim", 0) == 2 else val_states[i]
             last_state = seq[-1] if hasattr(seq, "ndim") and seq.ndim > 1 else seq
@@ -191,6 +200,10 @@ class PureLSTMAgent:
             class_pairs.append((rec_tier, tier))
             selected_actions.append(int(action))
             total_reward += reward
+            if progress_callback and (
+                (i + 1) % progress_interval == 0 or i + 1 == evaluation_count
+            ):
+                progress_callback(0.95 * (i + 1) / max(1, evaluation_count))
 
         scores = macro_scores(class_pairs)
         scores["average_reward"] = total_reward / max(1, len(class_pairs))
@@ -231,6 +244,8 @@ class PureLSTMAgent:
             tier: round(100.0 * count / total_predictions, 2)
             for tier, count in tier_counts.items()
         }
+        if progress_callback:
+            progress_callback(1.0)
         return scores
 
     def save(self, path: str | Path) -> None:

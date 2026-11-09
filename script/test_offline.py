@@ -4,6 +4,8 @@ import argparse
 import sys
 from pathlib import Path
 
+import torch
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
@@ -15,11 +17,46 @@ from src.utils.yaml_func import load_yaml
 from src.utils.metrics import append_metric
 
 
+def sample_evaluation_windows(
+    states: torch.Tensor, seq_len: int, limit: int | None
+) -> torch.Tensor:
+    if states.ndim != 2:
+        raise ValueError(f"Expected a 2D state tensor, got shape {tuple(states.shape)}")
+    if seq_len < 1:
+        raise ValueError("Sequence length must be positive")
+
+    window_count = len(states) - seq_len + 1
+    if window_count < 1:
+        raise ValueError(
+            f"Not enough test rows ({len(states)}) for sequence length {seq_len}"
+        )
+    if limit is None or limit >= window_count:
+        return states
+    if limit < 1:
+        raise ValueError("Evaluation limit must be positive or None")
+
+    starts = torch.linspace(0, window_count - 1, steps=limit).round().long()
+    return torch.stack(
+        [states[start : start + seq_len] for start in starts.tolist()]
+    )
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description="Offline evaluation for direct placement storage agents.")
     parser.add_argument("--test-data", default="data/process_data/test_offline_features.pt", help="test data location")
-    parser.add_argument("--limit", type=int, default=10000, help="data limit")
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=10000,
+        help="evaluation windows sampled evenly across the test timeline; 0 evaluates all",
+    )
     parser.add_argument("--model", choices=MODEL_CHOICES, default="drqn", help="model name [drqn, dqn, double_dqn, pure_lstm]")
+    parser.add_argument(
+        "--checkpoint",
+        type=Path,
+        default=None,
+        help="checkpoint path; defaults to the configured path for the selected model",
+    )
     parser.add_argument("--no-mongo", action="store_true", help="Disable mongo storage")
     parser.add_argument("--no-mlflow", action="store_true", help="Disable MLflow experiment tracking")
     
@@ -58,7 +95,7 @@ def main() -> int:
     agent = build_agent(args.model, agent_config, env_config)
     seq_len = int(agent_config.get("sequence_length", 16))
 
-    checkpoint = checkpoint_path(agent_config, args.model)
+    checkpoint = args.checkpoint or checkpoint_path(agent_config, args.model)
     if not checkpoint.exists():
         raise FileNotFoundError(f"Checkpoint not found at '{checkpoint}'. Please train the model first.")
 
@@ -66,11 +103,19 @@ def main() -> int:
     print(f"Loaded {args.model.upper()} agent checkpoint from: {checkpoint}")
 
     test_states = load_tensor(args.test_data, limit=None, mode="normal")
-    print(f"Evaluating model on {len(test_states)} test sequence steps...")
-
-    metrics = agent.evaluate_states(
-        test_states, seq_len, limit=args.limit if args.limit > 0 else None
+    evaluation_states = sample_evaluation_windows(
+        test_states, seq_len, args.limit if args.limit > 0 else None
     )
+    if evaluation_states.ndim == 3 or args.model in ("dqn", "double_dqn"):
+        evaluation_count = len(evaluation_states)
+    else:
+        evaluation_count = len(evaluation_states) - seq_len + 1
+    print(
+        f"Evaluating {evaluation_count} windows sampled across "
+        f"{len(test_states)} chronological test rows..."
+    )
+
+    metrics = agent.evaluate_states(evaluation_states, seq_len)
 
     # Multi-metric extraction
     accuracy = float(metrics.get("accuracy", 0.0))

@@ -2,8 +2,6 @@ from __future__ import annotations
 
 import re
 import sys
-import random
-from datetime import datetime
 from pathlib import Path
 
 import numpy as np
@@ -17,7 +15,9 @@ from src.dashboard.workflows import (
     check_torch_runtime,initialize_backend_services
 )
 from src.utils.yaml_func import load_merged_agent_config,load_yaml
+from src.utils.model_ids import make_model_id
 from src.agent.factory import MODEL_CHOICES
+from src.utils.metrics import select_best_online_runs
 from src.pipelines.live_workflows import (
     load_saved_agent, train_live, evaluate_offline, list_saved_models,
     build_model_catalog, load_model_metrics, latest_run, training_curves,
@@ -57,21 +57,19 @@ NUMERIC_CATALOG_COLS = [
     "offline_composite", "offline_reward", "offline_slo_compliance", "offline_storage_cost",
     "offline_slo_violations", "gap_accuracy", "gap_f1", "online_accuracy", "online_f1", "online_reward",
     "online_avg_latency_ms", "online_total_storage_cost", "online_final_cost_run_rate",
-    "online_decisions", "online_records_processed",
+    "online_decisions", "online_records_processed", "online_record_limit",
+    "online_comparison_score",
 ]
 
 
-def catalog_frame() -> pd.DataFrame:
-    df = pd.DataFrame(build_model_catalog())
+def catalog_frame(
+    online_overrides: dict[str, dict] | None = None,
+) -> pd.DataFrame:
+    df = pd.DataFrame(build_model_catalog(online_overrides=online_overrides))
     for col in NUMERIC_CATALOG_COLS:
         if col in df.columns:
             df[col] = pd.to_numeric(df[col], errors="coerce")
     return df
-
-
-def make_model_id(architecture: str) -> str:
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    return f"{architecture}_{stamp}_{random.randint(1, 100)}"
 
 
 @st.cache_resource(show_spinner="Starting backend services...")
@@ -108,7 +106,7 @@ with st.sidebar:
 
 
 if page == "Training":
-    st.header("Training Page 💕💕")
+    st.header("Training Page")
     yaml_path = "confige/models_config.yaml"
     try:
         CONFIG_DEFAULTS = load_yaml(yaml_path)
@@ -166,7 +164,13 @@ if page == "Training":
     p1, p2, p3, p4 = st.columns(4)
     steps_per_epoch = p1.number_input("Steps per epoch", min_value=1, max_value=10000, step=50, key="steps_per_epoch")
     train_row_limit = p2.number_input("Tensor train limit", min_value=0, step=1000, key="row_limit")
-    val_data_limit = p3.number_input("Validation limit", min_value=100, max_value=100000, step=1000, key="val_limit")
+    val_data_limit = p3.number_input(
+        "Validation limit (0 = all)",
+        min_value=0,
+        step=1000,
+        key="val_limit",
+        help="Maximum validation rows sampled across the full validation tensor. Enter 0 to use every row.",
+    )
     accuracy_threshold = p4.number_input(
         "Accuracy threshold", min_value=0.0, max_value=1.0, step=0.01, key="accuracy_threshold",
         help="Checkpoint eligibility gate. Training only stops on it after it has held for "
@@ -201,7 +205,7 @@ if page == "Training":
     val_path = t2.text_input("Validation tensor", key="validation_path")
     save_destination = t3.radio("Save Final Model To:", ["Local Only", "MLflow Only", "Both"])
 
-    start_clicked = st.button("🚀 Start Training", type="primary")
+    start_clicked = st.button("Start Training", type="primary")
     if start_clicked and int(epochs) <= int(pretrain_epochs) + int(min_td_epochs):
         st.warning(
             f"Epochs ({int(epochs)}) must be larger than pretrain epochs + min TD epochs "
@@ -303,7 +307,7 @@ if page == "Training":
 
 
 elif page == "Offline Evaluation":
-    st.header("Offline Evaluation Page 🧪")
+    st.header("Offline Evaluation Page")
 
     saved_models = list_saved_models()
     if not saved_models:
@@ -340,8 +344,9 @@ elif page == "Offline Evaluation":
     d1, d2, d3 = st.columns([3, 1, 1])
     test_path = d1.text_input("Test tensor", "data/process_data/test_offline_features.pt")
     test_limit = d2.number_input(
-        "Data limit (0 = all)", min_value=0, max_value=10_000_000, value=10000, step=1000,
-        help="Samples N sequence windows across the full test tensor while preserving each window's order. 0 = all windows.",
+        "Evaluation windows (0 = all)", min_value=0, max_value=10_000_000, value=100000, step=1000,
+        key="offline_test_limit",
+        help="Samples sequence windows evenly across the full test timeline. 0 = all windows.",
     )
     hidden_dim = d3.number_input(
         "Hidden size", min_value=8, max_value=512, step=8, value=default_hidden,
@@ -354,6 +359,15 @@ elif page == "Offline Evaluation":
     log_mlflow = l2.checkbox("Log to MLflow", value=False)
 
     if st.button(" Run Offline Test", type="primary"):
+        progress_bar = st.progress(0)
+        progress_status = st.empty()
+
+        def update_offline_progress(fraction: float) -> None:
+            percent = max(0, min(100, int(fraction * 100)))
+            progress_bar.progress(percent)
+            progress_status.caption(f"Offline evaluation progress: {percent}%")
+
+        progress_status.info("Loading model and test data...")
         with st.spinner(f"Evaluating {chosen_id}..."):
             try:
                 flat, details = evaluate_offline(
@@ -365,10 +379,14 @@ elif page == "Offline Evaluation":
                     hidden_dim=int(hidden_dim),
                     log_mongo=log_mongo,
                     log_mlflow=log_mlflow,
+                    progress_callback=update_offline_progress,
                 )
                 st.session_state["offline_result"] = (flat, details)
+                progress_status.success("Offline evaluation complete.")
             except Exception as exc:
                 st.session_state.pop("offline_result", None)
+                progress_bar.empty()
+                progress_status.empty()
                 st.error(f"Offline evaluation failed: {exc}")
 
     if "offline_result" in st.session_state:
@@ -441,7 +459,7 @@ elif page == "Offline Evaluation":
         st.subheader("Save Test Metrics")
         s1, s2 = st.columns([3, 1])
         save_name = s1.text_input("File name", f"{flat['model_id']}_offline_test")
-        if s2.button("💾 Save",  width="stretch"):
+        if s2.button("Save",  width="stretch"):
             try:
                 row_df = pd.DataFrame([{**flat, "confusion_matrix": str(details["confusion_matrix"])}])
                 out = save_named_metrics(row_df, save_name)
@@ -463,7 +481,7 @@ elif page == "Offline Evaluation":
 
 
 elif page == "Model Management":
-    st.header("Model Management 🗂️")
+    st.header("Model Management")
 
     report = st.session_state.pop("delete_report", None)
     if report:
@@ -515,9 +533,9 @@ elif page == "Model Management":
     view = view.sort_values(sort_col, ascending=ascending, na_position="last")
 
     table_cols = [
-        "model_id", "architecture", "hidden_dim", "created_at", "file_present", "size_mb",
-        "epochs_run", "best_epoch", "val_accuracy", "val_f1",
-        "offline_runs", "offline_accuracy", "offline_f1", "offline_composite", "gap_f1",
+        "model_id", "architecture", "hidden_dim", "created_at", "epochs_run", "best_epoch",
+        "val_accuracy", "val_f1", "offline_runs", "offline_accuracy", "offline_f1",
+        "offline_composite", "gap_f1",
     ]
     st.dataframe(view[table_cols].round(4),  width="stretch", hide_index=True)
     st.caption(
@@ -526,7 +544,7 @@ elif page == "Model Management":
     )
     st.download_button(
         "⬇️ Download catalog CSV",
-        view.drop(columns=["sort_key"]).to_csv(index=False),
+        view[table_cols].to_csv(index=False),
         file_name="model_catalog.csv",
         mime="text/csv",
     )
@@ -603,7 +621,7 @@ elif page == "Model Management":
             off_cols = [c for c in [
                 "created_at", "rows_evaluated", "accuracy", "macro_precision", "macro_recall", "macro_f1",
                 "composite_score", "average_reward", "slo_compliance_rate", "total_storage_cost",
-                "slo_violations", "is_mode_collapsed", "action_distribution", "test_path",
+                "is_mode_collapsed", "action_distribution",
             ] if c in off_df.columns]
             st.dataframe(off_df[off_cols].iloc[::-1],  width="stretch", hide_index=True)
             action_mix = latest_offline_action_pct(chosen_id)
@@ -624,7 +642,7 @@ elif page == "Model Management":
 
     # ---- delete -----------------------------------------------------------
     st.divider()
-    st.subheader("Delete models 🗑️")
+    st.subheader("Delete models")
     to_delete = st.multiselect(
         "Select models to delete",
         df["model_id"].tolist(),
@@ -636,7 +654,7 @@ elif page == "Model Management":
         "MLflow runs and MongoDB documents are not touched."
     )
     confirmed = st.checkbox(f"I understand this permanently deletes {len(to_delete)} model(s).", disabled=not to_delete)
-    if st.button("🗑️ Delete selected models", type="primary", disabled=not (to_delete and confirmed)):
+    if st.button("Delete selected models", type="primary", disabled=not (to_delete and confirmed)):
         st.session_state["delete_report"] = delete_models_full(to_delete, delete_metrics=delete_history)
         st.session_state.pop("offline_result", None)
         _rerun()
@@ -659,7 +677,13 @@ elif page == "Model Comparison":
         st.info("Pick at least two models.")
         st.stop()
 
-    sel = df[df["model_id"].isin(chosen_ids)].set_index("model_id").loc[
+    online_histories = {
+        model_id: load_model_metrics(model_id)["online_test"]
+        for model_id in chosen_ids
+    }
+    best_online_runs = select_best_online_runs(online_histories)
+    comparison_df = catalog_frame(online_overrides=best_online_runs)
+    sel = comparison_df[comparison_df["model_id"].isin(chosen_ids)].set_index("model_id").loc[
         chosen_ids
     ]
 
@@ -685,23 +709,7 @@ elif page == "Model Comparison":
     sel["gap_train_offline_acc"] = train_acc - sel["offline_accuracy"]
     sel["gap_f1"] = train_f1 - sel["offline_f1"]
 
-    # Online score: 50% F1, 25% relative cost-rate, 25% relative latency.
-    score_cols = ["online_f1", "online_final_cost_run_rate", "online_avg_latency_ms"]
-    valid_online = sel[score_cols].dropna()
-    valid_online = valid_online[
-        (valid_online["online_final_cost_run_rate"] > 0)
-        & (valid_online["online_avg_latency_ms"] > 0)
-    ]
-    sel["online_tradeoff_score"] = np.nan
-    if not valid_online.empty:
-        best_cost = float(valid_online["online_final_cost_run_rate"].min())
-        best_latency = float(valid_online["online_avg_latency_ms"].min())
-        for model_key, values in valid_online.iterrows():
-            sel.loc[model_key, "online_tradeoff_score"] = 100.0 * (
-                0.50 * float(np.clip(values["online_f1"], 0.0, 1.0))
-                + 0.25 * best_cost / float(values["online_final_cost_run_rate"])
-                + 0.25 * best_latency / float(values["online_avg_latency_ms"])
-            )
+    sel["online_tradeoff_score"] = sel.get("online_comparison_score", np.nan)
 
     # Metric label -> (column, higher_is_better or None for no ranking)
     spec = {
@@ -731,15 +739,6 @@ elif page == "Model Comparison":
         "Online • Total storage cost": ("online_total_storage_cost", False),
         "Online • Avg storage cost / decision": ("online_avg_storage_cost", False),
         "Online • Final cost run-rate": ("online_final_cost_run_rate", False),
-        "Online • All Hot total cost": ("online_hot_total_storage_cost", False),
-        "Online • All Warm total cost": ("online_warm_total_storage_cost", False),
-        "Online • All Cold total cost": ("online_cold_total_storage_cost", False),
-        "Online • All Hot avg latency (ms)": ("online_hot_avg_latency_ms", False),
-        "Online • All Warm avg latency (ms)": ("online_warm_avg_latency_ms", False),
-        "Online • All Cold avg latency (ms)": ("online_cold_avg_latency_ms", False),
-        "Online • All Hot run-rate": ("online_hot_final_cost_run_rate", False),
-        "Online • All Warm run-rate": ("online_warm_final_cost_run_rate", False),
-        "Online • All Cold run-rate": ("online_cold_final_cost_run_rate", False),
         "Online • Quality/cost/latency score": ("online_tradeoff_score", True),
     }
 
@@ -776,59 +775,118 @@ elif page == "Model Comparison":
         st.dataframe(table.round(4),  width="stretch")
     st.caption(
         "Green = best value in the row. Lower online latency and storage costs are better. "
-        "The online quality/cost/latency score is relative to the selected models: "
-        "50% online macro F1, 25% inverse final cost run-rate, and 25% inverse average latency."
+        "Each model uses its highest-scoring completed online run (the same 50% online macro F1, "
+        "25% inverse final cost run-rate, and 25% inverse average latency formula), scored relative to "
+        "completed runs for the selected models. Run history is retained."
     )
+    run_selection = pd.DataFrame([
+        {
+            "Model": model_id,
+            "Selected online run": (
+                str(sel.loc[model_id].get("online_run_id"))
+                if isinstance(sel.loc[model_id].get("online_run_id"), str)
+                else "—"
+            ),
+            "Selection": (
+                "Best completed run"
+                if model_id in best_online_runs
+                else "Latest available (no completed scoreable run)"
+            ),
+            "Records processed": sel.loc[model_id].get("online_records_processed", np.nan),
+            "Record limit": sel.loc[model_id].get("online_record_limit", np.nan),
+            "Comparison score": sel.loc[model_id].get("online_tradeoff_score", np.nan),
+        }
+        for model_id in chosen_ids
+    ])
+    st.dataframe(run_selection, width="stretch", hide_index=True)
 
     st.subheader("Online Agent vs. Fixed-Tier Baselines vs. Rule-Based Baselines")
     st.caption(
-        "Each fixed-tier baseline replays the same accepted online decision states and sums the simulator's "
-        "storage cost and latency as if every state stayed in that tier. These are counterfactual estimates: "
-        "they exclude migration cost and capacity rejection. The S3-style rule also does not enforce physical capacity. "
-        "Macro F1 uses the same cost/SLO heuristic labels as online tests. "
-        "S3 replays trace events while an RL run scores eligible volume snapshots, so decision counts differ; compare average "
-        "cost per decision, latency, and the displayed counts. S3 is shown when its trace, record limit, and environment "
-        "match at least one selected model; the matching model names appear in its row."
+        "Each model's Agent result is shown once. The All Hot, All Warm, and All Cold counterfactuals are shown "
+        "once, using one selected model's accepted online decision states; they exclude migration cost and capacity "
+        "rejection. Their reference model is shown in the Model column. Compare sample counts before comparing costs. "
+        "S3 is shown only when its trace, record limit, and environment match that reference model; S3 counts raw trace "
+        "events while online results count evaluated decisions."
     )
     baseline_rows = []
+    baseline_columns = (
+        ("All Hot", "online_hot_total_storage_cost", "online_hot_avg_storage_cost",
+         "online_hot_avg_latency_ms", "online_hot_final_cost_run_rate",
+         "online_hot_baseline_macro_f1", 0),
+        ("All Warm", "online_warm_total_storage_cost", "online_warm_avg_storage_cost",
+         "online_warm_avg_latency_ms", "online_warm_final_cost_run_rate",
+         "online_warm_baseline_macro_f1", 1),
+        ("All Cold", "online_cold_total_storage_cost", "online_cold_avg_storage_cost",
+         "online_cold_avg_latency_ms", "online_cold_final_cost_run_rate",
+         "online_cold_baseline_macro_f1", 2),
+    )
+    reference_candidates = [
+        model_id for model_id in chosen_ids
+        if not pd.isna(sel.loc[model_id].get("online_decisions", np.nan))
+        and any(
+            not pd.isna(sel.loc[model_id].get(cost_col, np.nan))
+            for _, cost_col, *_ in baseline_columns
+        )
+    ]
+    reference_model_id = (
+        st.selectbox(
+            "Reference model for shared fixed-tier baselines",
+            reference_candidates,
+        )
+        if reference_candidates
+        else None
+    )
+
     for model_id in chosen_ids:
         row = sel.loc[model_id]
         if pd.isna(row.get("online_decisions", np.nan)):
             continue
-        for strategy, cost_col, avg_cost_col, latency_col, run_rate_col, f1_col, fixed_tier in (
-            ("Agent", "online_total_storage_cost", "online_avg_storage_cost", "online_avg_latency_ms", "online_final_cost_run_rate", "online_f1", None),
-            ("All Hot", "online_hot_total_storage_cost", "online_hot_avg_storage_cost", "online_hot_avg_latency_ms", "online_hot_final_cost_run_rate", "online_hot_baseline_macro_f1", 0),
-            ("All Warm", "online_warm_total_storage_cost", "online_warm_avg_storage_cost", "online_warm_avg_latency_ms", "online_warm_final_cost_run_rate", "online_warm_baseline_macro_f1", 1),
-            ("All Cold", "online_cold_total_storage_cost", "online_cold_avg_storage_cost", "online_cold_avg_latency_ms", "online_cold_final_cost_run_rate", "online_cold_baseline_macro_f1", 2),
-        ):
-            if fixed_tier is not None and pd.isna(row.get(cost_col, np.nan)):
+        total_gb = row.get("online_total_data_gb", np.nan)
+        if pd.isna(total_gb):
+            total_gb = row.get("online_hot_baseline_data_gb", np.nan)
+        decisions = [
+            row.get(f"online_{tier.lower()}_decisions", np.nan)
+            for tier in ("Hot", "Warm", "Cold")
+        ]
+        baseline_rows.append({
+            "Model": model_id,
+            "Placement": "Agent",
+            "Macro F1": row.get("online_f1", np.nan),
+            "Decisions (H/W/C)": " / ".join(
+                "—" if pd.isna(value) else f"{int(value):,}" for value in decisions
+            ),
+            "Samples evaluated": row.get("online_decisions", np.nan),
+            "Hot data (GB)": row.get("online_hot_data_gb", np.nan),
+            "Warm data (GB)": row.get("online_warm_data_gb", np.nan),
+            "Cold data (GB)": row.get("online_cold_data_gb", np.nan),
+            "Total data stored (GB)": total_gb,
+            "Test storage cost": row.get("online_total_storage_cost", np.nan),
+            "Avg cost / decision": row.get("online_avg_storage_cost", np.nan),
+            "Average latency (ms)": row.get("online_avg_latency_ms", np.nan),
+            "Final cost run-rate": row.get("online_final_cost_run_rate", np.nan),
+        })
+
+    if reference_model_id is not None:
+        row = sel.loc[reference_model_id]
+        total_gb = row.get("online_total_data_gb", np.nan)
+        if pd.isna(total_gb):
+            total_gb = row.get("online_hot_baseline_data_gb", np.nan)
+        decision_count = row.get("online_decisions", np.nan)
+        for strategy, cost_col, avg_cost_col, latency_col, run_rate_col, f1_col, fixed_tier in baseline_columns:
+            if pd.isna(row.get(cost_col, np.nan)):
                 continue
-            total_gb = row.get("online_total_data_gb", np.nan)
-            if pd.isna(total_gb):
-                total_gb = row.get("online_hot_baseline_data_gb", np.nan)
-            if fixed_tier is None:
-                hot_gb = row.get("online_hot_data_gb", np.nan)
-                warm_gb = row.get("online_warm_data_gb", np.nan)
-                cold_gb = row.get("online_cold_data_gb", np.nan)
-            else:
-                hot_gb = total_gb if fixed_tier == 0 else 0.0
-                warm_gb = total_gb if fixed_tier == 1 else 0.0
-                cold_gb = total_gb if fixed_tier == 2 else 0.0
-            if fixed_tier is None:
-                decisions = [row.get(f"online_{tier.lower()}_decisions", np.nan) for tier in ("Hot", "Warm", "Cold")]
-            else:
-                count = row.get("online_decisions", np.nan)
-                decisions = [count if i == fixed_tier else 0 for i in range(3)]
             baseline_rows.append({
-                "Model": model_id,
+                "Model": f"Reference: {reference_model_id}",
                 "Placement": strategy,
                 "Macro F1": row.get(f1_col, np.nan),
-                "Decisions (H/W/C)": (
-                    " / ".join("—" if pd.isna(value) else f"{int(value):,}" for value in decisions)
+                "Decisions (H/W/C)": " / ".join(
+                    f"{int(decision_count):,}" if i == fixed_tier else "0"
+                    for i in range(3)
                 ),
-                "Hot data (GB)": hot_gb,
-                "Warm data (GB)": warm_gb,
-                "Cold data (GB)": cold_gb,
+                "Samples evaluated": decision_count,
+                "Hot data (GB)": total_gb if fixed_tier == 0 else 0.0,
+                "Warm data (GB)": total_gb if fixed_tier == 1 else 0.0,
+                "Cold data (GB)": total_gb if fixed_tier == 2 else 0.0,
                 "Total data stored (GB)": total_gb,
                 "Test storage cost": row.get(cost_col, np.nan),
                 "Avg cost / decision": row.get(avg_cost_col, np.nan),
@@ -850,31 +908,31 @@ elif page == "Model Comparison":
             _record_limit(s3.get("record_limit")),
             _as_mapping(s3.get("environment_signature")),
         )
-        matching_model_ids = []
-        for model_id in chosen_ids:
-            row = sel.loc[model_id]
+        matching_reference = False
+        if reference_model_id is not None:
+            row = sel.loc[reference_model_id]
             model_signature = (
                 str(row.get("online_workload_path") or ""),
                 _record_limit(row.get("online_record_limit")),
                 _as_mapping(row.get("online_environment_signature")),
             )
-            if (
+            matching_reference = (
                 model_signature == s3_signature
                 and model_signature[0]
                 and model_signature[2]
-            ):
-                matching_model_ids.append(model_id)
+            )
 
-        if matching_model_ids:
+        if matching_reference:
             s3_gb = s3.get("tier_gb", {})
             s3_counts = s3.get("decision_counts", s3.get("tier_decision_counts", {}))
             baseline_rows.append({
-                "Model": f"S3 Frequency Baseline (matches {', '.join(matching_model_ids)})",
+                "Model": "S3 Intelligent-Tiering",
                 "Placement": f"S3 Intelligent-Tiering ({int(s3.get('idle_warm_threshold', 30))}/{int(s3.get('idle_cold_threshold', 90))} idle events)",
                 "Macro F1": s3.get("macro_f1", s3.get("f1_score", np.nan)),
                 "Decisions (H/W/C)": " / ".join(
                     f"{int(s3_counts.get(name, 0)):,}" for name in ("Hot", "Warm", "Cold")
                 ),
+                "Samples evaluated": s3.get("records_processed", np.nan),
                 "Hot data (GB)": s3_gb.get("Hot", np.nan),
                 "Warm data (GB)": s3_gb.get("Warm", np.nan),
                 "Cold data (GB)": s3_gb.get("Cold", np.nan),
@@ -887,19 +945,70 @@ elif page == "Model Comparison":
         else:
             st.info(
                 "The latest S3 baseline is not shown because its trace, record limit, or tier cost/latency "
-                "configuration does not match any selected model's latest online run. Re-run it using the "
-                "same trace, limit, and one selected model's saved environment configuration."
+                "configuration does not match the fixed-tier reference model's latest online run. Re-run it "
+                "using the same trace, limit, and reference model's saved environment configuration."
             )
     elif not any(item["Placement"] == "Agent" for item in baseline_rows):
         st.info("No completed online test or saved S3 baseline is available for this comparison yet.")
     baseline_table = pd.DataFrame(baseline_rows)
     if not baseline_table.empty and baseline_table.drop(columns=["Model", "Placement"]).notna().any().any():
+        evaluation_strategies = {
+            "Cost-oriented": (0.70, 0.30),
+            "Balanced": (0.50, 0.50),
+            "Performance-oriented": (0.30, 0.70),
+        }
+        selected_strategy = st.selectbox(
+            "Evaluation strategy",
+            list(evaluation_strategies),
+            format_func=lambda strategy: (
+                f"{strategy} ({evaluation_strategies[strategy][0]:.0%} cost / "
+                f"{evaluation_strategies[strategy][1]:.0%} latency)"
+            ),
+            key="comparison_evaluation_strategy",
+        )
+        cost_weight, latency_weight = evaluation_strategies[selected_strategy]
+
+        score_metrics = baseline_table[
+            ["Final cost run-rate", "Average latency (ms)"]
+        ].apply(pd.to_numeric, errors="coerce")
+        score_metrics = score_metrics.replace([np.inf, -np.inf], np.nan)
+        valid_score_metrics = score_metrics.dropna()
+        baseline_table["Score"] = np.nan
+        if not valid_score_metrics.empty:
+            def _normalize_lower_is_better(values):
+                minimum = values.min()
+                maximum = values.max()
+                if maximum == minimum:
+                    return pd.Series(0.0, index=values.index)
+                return (values - minimum) / (maximum - minimum)
+
+            cost_normalized = _normalize_lower_is_better(
+                valid_score_metrics["Final cost run-rate"]
+            )
+            latency_normalized = _normalize_lower_is_better(
+                valid_score_metrics["Average latency (ms)"]
+            )
+            baseline_table.loc[valid_score_metrics.index, "Score"] = (
+                cost_weight * cost_normalized
+                + latency_weight * latency_normalized
+            )
+
+        st.caption(
+            f"{selected_strategy}: {cost_weight:.0%} cost + {latency_weight:.0%} latency. "
+            "Score = weighted normalized final cost run-rate and average latency, calculated "
+            "across the displayed rows; lower is better (0 = best, 1 = worst)."
+        )
+        baseline_table = baseline_table.sort_values(
+            "Score", ascending=True, na_position="last", kind="mergesort"
+        )
         st.dataframe(
             baseline_table.style.format(
-                {"Macro F1": "{:.4f}", "Hot data (GB)": "{:,.2f}", "Warm data (GB)": "{:,.2f}", "Cold data (GB)": "{:,.2f}",
+                {"Macro F1": "{:.4f}", "Samples evaluated": "{:,.0f}",
+                 "Hot data (GB)": "{:,.2f}", "Warm data (GB)": "{:,.2f}", "Cold data (GB)": "{:,.2f}",
                  "Total data stored (GB)": "{:,.2f}", "Test storage cost": "{:,.2f}",
                  "Avg cost / decision": "{:,.4f}",
-                 "Average latency (ms)": "{:,.2f}", "Final cost run-rate": "{:,.2f}"},
+                 "Average latency (ms)": "{:,.2f}", "Final cost run-rate": "{:,.2f}",
+                 "Score": "{:.4f}"},
                 na_rep="—",
             ),
             hide_index=True,
@@ -907,21 +1016,6 @@ elif page == "Model Comparison":
         )
     else:
         st.info("No saved online cost or latency data for the selected models.")
-
-    st.subheader("Model info")
-    info_cols = [
-        "architecture",
-        "hidden_dim",
-        "created_at",
-        "size_mb",
-        "epochs_run",
-        "best_epoch",
-        "offline_runs",
-    ]
-    st.dataframe(
-        sel[[c for c in info_cols if c in sel.columns]],
-         width="stretch",
-    )
 
     with_offline = sel[sel["offline_runs"] > 0]
     if not with_offline.empty:

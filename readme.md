@@ -21,7 +21,7 @@ The tier state feature uses three discrete IDs: `0 = Hot`, `1 = Warm`, and `2 = 
 
 ## Quick Start
 
-Use a Python environment with the packages in `requirements.txt` and the additional runtime packages described in [how_to_run_setup.md](how_to_run_setup.md). Download the Tencent Cloud Virtual Disk Traces ZIP dataset and place it at `data/raw_data_ziped/Cloud_Disk_dataset.zip`. From the repository root, extract and convert up to 10 million rows into the raw Parquet file, then clean and split the data and generate the training scalers:
+Activate the `DRQNAenv_v2` Conda environment and install the packages in `requirements.txt` plus the additional runtime packages described in [how_to_run_setup.md](how_to_run_setup.md). Download the Tencent Cloud Virtual Disk Traces ZIP dataset and place it at `data/raw_data_ziped/Cloud_Disk_dataset.zip`. From the repository root, extract and convert up to 10 million rows into the raw Parquet file, then clean and split the data and generate the training scalers:
 
 ```powershell
 python data/exploratory_data_analysis/extract_raw_data.py
@@ -30,12 +30,14 @@ python data/processed_data/clean_procees_data.py
 
 This writes tensors and the online-test Parquet file to `data/process_data/`, and fitted scaler metadata to `data/scaler/scalers.json`.
 
-Train a configured model and run offline evaluation after preprocessing. A trained checkpoint must exist before evaluation:
+Train a configured model and run offline evaluation after preprocessing. The training/validation limits default to `0` (all rows); pass a positive limit to cap either tensor:
 
 ```powershell
-python script/train.py --model drqn --epochs 5 --max-steps 1000 --limit 100000 --no-mongo --no-mlflow
+python script/train.py --model drqn --model-id drqn_cli_run --epochs 5 --max-steps 1000 --train-limit 100000 --val-limit 10000 --save-destination "Local Only" --no-mongo
 python script/test_offline.py --model drqn --test-data data/process_data/test_offline_features.pt --limit 10000 --no-mongo --no-mlflow
 ```
+
+The final model and training metrics are named with the supplied Model ID. Choose `--save-destination "Local Only"`, `"MLflow Only"`, or `"Both"`; advanced stopping and replay settings are available through `--pretrain-epochs`, `--min-td-epochs`, `--confirm-epochs`, `--patience`, and `--replay-refresh-size`.
 
 Start the interactive dashboard from the project root:
 

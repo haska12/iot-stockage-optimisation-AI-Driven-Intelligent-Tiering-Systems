@@ -9,7 +9,7 @@ import sys
 import time
 from collections import Counter
 from pathlib import Path
-from typing import Any, Iterator, Dict, List
+from typing import Any, Callable, Iterator, Dict, List
 
 import numpy as np
 import torch
@@ -25,6 +25,7 @@ from src.utils.classification_metrics import macro_scores, recommended_tier_from
 from src.utils.metrics import (
     append_metric, register_model, list_registered_models, load_config,
     print_debug_confusion_matrix, METRICS_DIR, REGISTRY_PATH, CONFIG_DIR,
+    select_best_online_runs,
 )
 from src.utils.yaml_func import load_yaml, load_merged_agent_config
 from src.tracking import MLflowTracker, ModelRegistryManager
@@ -134,6 +135,30 @@ def sample_contiguous_chunks(states: torch.Tensor, limit: int | None, seq_len: i
         if len(selected) >= limit:
             break
     return states[torch.tensor(selected[:limit], dtype=torch.long)]
+
+
+def sample_evaluation_windows(
+    states: torch.Tensor, seq_len: int, limit: int | None
+) -> torch.Tensor:
+    """Sample contiguous sequence windows evenly across a chronological tensor."""
+    if states.ndim != 2:
+        raise ValueError(f"Expected a 2D state tensor, got shape {tuple(states.shape)}")
+    if seq_len < 1:
+        raise ValueError("Sequence length must be positive")
+
+    window_count = len(states) - seq_len + 1
+    if window_count < 1:
+        raise ValueError(
+            f"Not enough test rows ({len(states)}) for sequence length {seq_len}"
+        )
+    if limit is None or limit >= window_count:
+        return states
+    if limit < 1:
+        raise ValueError("Evaluation limit must be positive or None")
+
+    starts = torch.linspace(0, window_count - 1, steps=limit).round().long()
+    offsets = torch.arange(seq_len)
+    return states[starts[:, None] + offsets[None, :]]
 
 
 def load_saved_agent(record: dict[str, Any]):
@@ -657,6 +682,7 @@ def evaluate_offline(
     hidden_dim: int | None = None,
     log_mongo: bool = False,
     log_mlflow: bool = False,
+    progress_callback: Callable[[float], None] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Offline test of a saved agent (same logic as test_offline.py).
 
@@ -689,9 +715,23 @@ def evaluate_offline(
         else len(test_states)
     )
     eval_limit = available_windows if not limit else min(int(limit), available_windows)
+    evaluation_states = sample_evaluation_windows(
+        test_states, seq_len, eval_limit
+    )
 
     start = time.perf_counter()
-    metrics = agent.evaluate_states(test_states, seq_len, limit=eval_limit)
+    if progress_callback:
+        progress_callback(0.05)
+
+    def report_evaluation_progress(fraction: float) -> None:
+        if progress_callback:
+            progress_callback(0.05 + 0.9 * fraction)
+
+    metrics = agent.evaluate_states(
+        evaluation_states,
+        seq_len,
+        progress_callback=report_evaluation_progress if progress_callback else None,
+    )
     eval_seconds = time.perf_counter() - start
 
     accuracy = float(metrics.get("accuracy", 0.0))
@@ -752,6 +792,8 @@ def evaluate_offline(
     })
     clean = sanitize_for_arrow(metrics)
     append_metric("offline_test", model_id, clean)
+    if progress_callback:
+        progress_callback(1.0)
 
     notes: list[str] = []
     if log_mongo:
@@ -925,6 +967,15 @@ def _pick(row: dict[str, Any] | None, *keys: str) -> float | None:
     return None
 
 
+def best_online_test_runs(model_ids: list[str]) -> dict[str, dict[str, Any]]:
+    """Return each model's highest-scoring completed run without changing stored history."""
+    histories = {
+        model_id: load_model_metrics(model_id)["online_test"]
+        for model_id in model_ids
+    }
+    return select_best_online_runs(histories)
+
+
 def load_model_metrics(model_id: str) -> dict[str, Any]:
     """All stored metrics of one model: training epochs, final training score,
     every offline test run, and the last online-stream step."""
@@ -941,7 +992,9 @@ def load_model_metrics(model_id: str) -> dict[str, Any]:
     }
 
 
-def build_model_catalog() -> list[dict[str, Any]]:
+def build_model_catalog(
+    online_overrides: dict[str, dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     """One flat row per model: files, hyper-parameters, validation (training) scores,
     latest offline-test scores, online scores and the validation->test gap.
 
@@ -975,7 +1028,9 @@ def build_model_catalog() -> list[dict[str, Any]]:
         off = offline_rows[-1] if offline_rows else None
         online_test_rows = data["online_test"]
         # Prefer the completed online-test summary; fall back to an online stream metric.
-        online = online_test_rows[-1] if online_test_rows else data["online_last"]
+        online = (online_overrides or {}).get(model_id)
+        if online is None:
+            online = online_test_rows[-1] if online_test_rows else data["online_last"]
         pure_tier_baselines = _as_mapping((online or {}).get("pure_tier_baselines"))
         online_tier_gb = _as_mapping((online or {}).get("tier_gb"))
         online_tier_decision_counts = _as_mapping((online or {}).get("tier_decision_counts"))
@@ -1027,6 +1082,8 @@ def build_model_catalog() -> list[dict[str, Any]]:
             "online_f1": _pick(online, "f1_score"),
             "online_reward": _pick(online, "average_reward"),
             "online_test_runs": len(online_test_rows),
+            "online_run_id": (online or {}).get("run_id"),
+            "online_comparison_score": _pick(online, "comparison_score"),
             "online_avg_latency_ms": _pick(online, "avg_latency_ms"),
             "online_total_storage_cost": _pick(online, "total_storage_cost"),
             "online_avg_storage_cost": _pick(online, "avg_storage_cost"),

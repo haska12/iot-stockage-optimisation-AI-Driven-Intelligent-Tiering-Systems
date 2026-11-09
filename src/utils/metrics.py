@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -127,6 +128,95 @@ def read_metrics(metrics_dir: str | Path = METRICS_DIR) -> list[dict[str, Any]]:
                 if line:
                     rows.append(json.loads(line))
     return rows
+
+
+def _metric_number(row: dict[str, Any], *keys: str) -> float | None:
+    for key in keys:
+        value = row.get(key)
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, (int, float)) and math.isfinite(float(value)):
+            return float(value)
+    return None
+
+
+def online_comparison_score(
+    f1: float,
+    cost: float,
+    latency: float,
+    best_cost: float,
+    best_latency: float,
+) -> float | None:
+    """Same 50% F1 / 25% relative cost / 25% relative latency score as Model Comparison."""
+    values = (f1, cost, latency, best_cost, best_latency)
+    if not all(math.isfinite(float(value)) for value in values):
+        return None
+    if cost <= 0 or latency <= 0 or best_cost <= 0 or best_latency <= 0:
+        return None
+    return 100.0 * (
+        0.50 * max(0.0, min(1.0, f1))
+        + 0.25 * best_cost / cost
+        + 0.25 * best_latency / latency
+    )
+
+
+def select_best_online_runs(
+    histories: dict[str, list[dict[str, Any]]],
+) -> dict[str, dict[str, Any]]:
+    """Select each model's highest-scoring completed online run without changing history."""
+    runs_by_model: dict[str, list[dict[str, Any]]] = {}
+    candidates: list[dict[str, Any]] = []
+    for model_id, history in histories.items():
+        valid_runs = []
+        for index, run in enumerate(history):
+            reason = str(run.get("reason") or "").strip().lower()
+            processed = _metric_number(run, "records_processed")
+            record_limit = _metric_number(run, "record_limit")
+            completed = reason in {"data limit reached", "producer finished and lag drained"}
+            if not reason and processed is not None and record_limit is not None:
+                completed = processed >= record_limit
+            if (
+                not completed
+                or run.get("placement_error")
+                or (_metric_number(run, "capacity_rejections") or 0) > 0
+            ):
+                continue
+            f1 = _metric_number(run, "f1_score", "macro_f1")
+            cost = _metric_number(run, "final_cost_run_rate")
+            latency = _metric_number(run, "avg_latency_ms")
+            if f1 is None or cost is None or latency is None or cost <= 0 or latency <= 0:
+                continue
+            candidate = {**run, "_history_index": index}
+            valid_runs.append(candidate)
+            candidates.append(candidate)
+        runs_by_model[model_id] = valid_runs
+
+    if not candidates:
+        return {}
+    best_cost = min(float(run["final_cost_run_rate"]) for run in candidates)
+    best_latency = min(float(run["avg_latency_ms"]) for run in candidates)
+    selected: dict[str, dict[str, Any]] = {}
+    for model_id, runs in runs_by_model.items():
+        ranked = []
+        for run in runs:
+            f1 = _metric_number(run, "f1_score", "macro_f1")
+            if f1 is None:
+                continue
+            score = online_comparison_score(
+                f1,
+                float(run["final_cost_run_rate"]),
+                float(run["avg_latency_ms"]),
+                best_cost,
+                best_latency,
+            )
+            if score is not None:
+                ranked.append((score, int(run["_history_index"]), run))
+        if ranked:
+            score, _, run = max(ranked, key=lambda item: (item[0], item[1]))
+            selected[model_id] = {
+                key: value for key, value in run.items() if key != "_history_index"
+            } | {"comparison_score": score}
+    return selected
 
 
 def latest_checkpoint(model: str) -> Path:

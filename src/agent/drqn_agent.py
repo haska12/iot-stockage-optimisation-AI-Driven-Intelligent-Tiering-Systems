@@ -3,7 +3,7 @@ from __future__ import annotations
 import random
 from pathlib import Path
 import sys
-from typing import Any, Tuple
+from typing import Any, Callable, Tuple
 
 import numpy as np
 import torch
@@ -367,7 +367,13 @@ class DRQNAgent:
             action = self._masked_argmax(q_vals, action_mask)
         return action, new_hidden, 0.0
 
-    def evaluate_states(self, val_states: Any, seq_len: int, limit: int | None = None) -> dict[str, Any]:
+    def evaluate_states(
+        self,
+        val_states: Any,
+        seq_len: int,
+        limit: int | None = None,
+        progress_callback: Callable[[float], None] | None = None,
+    ) -> dict[str, Any]:
         from src.utils.classification_metrics import macro_scores, recommended_tier_from_state
         from src.utils.metrics import (
             aggregate_episode_metrics,
@@ -400,6 +406,8 @@ class DRQNAgent:
         self.model.eval()
 
         eval_batch_size = int(self.config.get("eval_batch_size", 2048))
+        if progress_callback:
+            progress_callback(0.0)
 
         for batch_start in range(0, evaluation_count, eval_batch_size):
             batch_end = min(batch_start + eval_batch_size, evaluation_count)
@@ -452,6 +460,11 @@ class DRQNAgent:
                 total_reward += reward
                 selected_actions.append(int(action))
 
+            if progress_callback:
+                progress_callback(
+                    0.85 * batch_end / max(1, evaluation_count)
+                )
+
         scores = macro_scores(class_pairs)
         scores["average_reward"] = total_reward / max(1, len(class_pairs))
         scores.update(aggregate_episode_metrics(step_infos))
@@ -464,7 +477,7 @@ class DRQNAgent:
             evaluation_count,
             int(self.config.get("occupancy_evaluation_limit", 5000)),
         )
-        for i in window_indices[:occupancy_limit]:
+        for occupancy_index, i in enumerate(window_indices[:occupancy_limit], start=1):
             i = int(i)
             seq = val_states[i : i + seq_len] if getattr(val_states, "ndim", 0) == 2 else val_states[i]
             model_seq = seq
@@ -478,6 +491,13 @@ class DRQNAgent:
             if terminated or truncated:
                 occupancy_env.reset(seed=self.seed + i + 1)
                 occupancy_hidden = None
+            if progress_callback and (
+                occupancy_index % max(1, occupancy_limit // 100) == 0
+                or occupancy_index == occupancy_limit
+            ):
+                progress_callback(
+                    0.85 + 0.14 * occupancy_index / max(1, occupancy_limit)
+                )
 
         occupancy_metrics = aggregate_episode_metrics(occupancy_infos)
         predicted_tiers = [predicted for _, predicted in class_pairs]
@@ -535,6 +555,8 @@ class DRQNAgent:
                 + f"   (n={row_total}, recall={row_acc:.3f})"
             )
         scores["confusion_matrix"] = matrix
+        if progress_callback:
+            progress_callback(1.0)
         return scores
 
     def save(self, path: str | Path) -> None:
